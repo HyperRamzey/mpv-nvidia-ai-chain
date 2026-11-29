@@ -198,9 +198,10 @@ shader: 34.1 code values at 1.0, 12.6 at 0.5, 0.01 at 0.0. At k = 1.147 the
 same measure is 0.224 (normalized) at 1.0 and 0.055 at 0.5. `beam strength
 <0..1>` overrides it live.
 
-### Two properties are forced while the beam is on
+### Three properties are forced while the beam is on
 
-Both are saved before the change and restored by `beam off`:
+All three are saved before the change and restored by `beam off` (and guarded
+against conditional `[HDR]` auto-profile overrides while active):
 
 - `vo=gpu-next`. The phase is driven by the shader's `frame` counter, and only
   gpu-next feeds it from libplacebo's per-hook-execution counter, which
@@ -215,6 +216,13 @@ Both are saved before the change and restored by `beam off`:
   runs the hook a second time (measured +8..18% counter steps at 240 Hz), so
   the beam skips phases and judders. The shader maps PQ per pixel and needs no
   global peak.
+- `blend-subtitles=no`. Under `interpolation=yes`, `blend-subtitles=yes` or
+  `video` places subtitles onto `image->overlays` inside `pl_render_image_mix`,
+  *before* `PL_HOOK_OUTPUT`, so bright high-contrast glyphs and anti-aliased
+  edges strobe at the sweep rate (distinctly visible at 165 Hz `k=2` / 82.5 Hz)
+  while allocating video-resolution glyph atlases and invalidating mixed frame
+  caches on subtitle changes. Forcing `blend-subtitles=no` moves subtitles to
+  post-hook `target->overlays`.
 
 Integer frame multiplication cannot express 165/3 = 55, so the chain uses the
 patched VFG filter's float-timestep mode (`FrameMultiplier=0` + `Timestep`,
@@ -222,7 +230,7 @@ filter option `out-fps`, runtime `vf-command vfg out-fps <fps>`). Measured on a
 165 Hz panel: `est-vf=55`, **165.1 renders/s**, `subframes=3`, `transfer=pq`,
 `peak_nits=630`; `beam off` restores VFG to its configured integer mode
 (144 fps in that chain) and puts `interpolation`/`video-sync`/`tscale`,
-`hdr-compute-peak` and `vo` back.
+`hdr-compute-peak`, `blend-subtitles` and `vo` back.
 
 ## Keybinds (60% layout, same convention as the DLSS 5 set)
 

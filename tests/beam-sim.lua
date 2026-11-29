@@ -71,12 +71,17 @@ local function new_player(initial)
         -- so presence checks behave the way they do in a real player.
         if args[1] == "change-list" and args[2] == "glsl-shaders" then
             local op, path = args[3], args[4]
+            local cur = player.props["glsl-shaders"] or ""
+            local sep = player.shader_sep or (cur:find(":", 1, true) and ":" or ",")
             local list = {}
-            for item in (player.props["glsl-shaders"] or ""):gmatch("[^,]+") do
+            for item in cur:gmatch("[^,:]+") do
                 if item ~= path then list[#list + 1] = item end
             end
             if op == "append" then list[#list + 1] = path end
-            player.props["glsl-shaders"] = table.concat(list, ",")
+            player.props["glsl-shaders"] = table.concat(list, sep)
+            if player.native and type(player.native["glsl-shaders"]) == "table" then
+                player.native["glsl-shaders"] = list
+            end
         end
     end
     function mp.osd_message(text, secs)
@@ -538,6 +543,7 @@ do
         ["vo"] = "gpu",
         ["current-vo"] = "gpu",
         ["hdr-compute-peak"] = "auto",
+        ["blend-subtitles"] = "video",
     }))
     local api = player.api
     api.enable()
@@ -575,14 +581,17 @@ do
     near(api.state.strength, 1.0,
          "message strength: auto follows the x6 sweep, not just the refresh", 1e-9)
 
-    -- The phase counter is only trustworthy on vo=gpu-next, and the peak pass
-    -- runs the hook twice; both are forced while the beam is on and restored
-    -- afterwards.
+    -- The phase counter is only trustworthy on vo=gpu-next, the peak pass runs
+    -- the hook twice, and blend-subtitles=video/yes would draw subtitles into
+    -- `image->overlays` before PL_HOOK_OUTPUT; all three are forced while the
+    -- beam is on and restored afterwards.
     equal(player.props["hdr-compute-peak"], "no", "enable: peak pass disabled")
+    equal(player.props["blend-subtitles"], "no", "enable: subtitles kept post-hook")
     equal(player.props["vo"], "gpu-next", "enable: vo forced to gpu-next")
     assert(api.state.on, "enable: beam is on")
     api.disable()
     equal(player.props["hdr-compute-peak"], "auto", "disable: peak pass restored")
+    equal(player.props["blend-subtitles"], "video", "disable: blend-subtitles restored")
     equal(player.props["vo"], "gpu", "disable: vo restored")
     api.disable()
     equal(player.props["glsl-shader-opts"], "", "disable: clears previously empty glsl-shader-opts")
@@ -766,6 +775,73 @@ do
     player.messages.beam("retarget")
     equal(player.count("vf-command", "vfg", "out-fps"), outfps_count + 1,
         "retarget clears vfg-off and retargets VFG")
+end
+
+do
+    -- Conditional [HDR] auto-profile firing after beam enable() must not leave
+    -- blend-subtitles=video, hdr-compute-peak=yes, or video-sync=audio active,
+    -- nor spam shader-opts/VFG retargets, and disable() must restore the
+    -- profile's values afterwards without re-triggering the guard.
+    local player = new_player(sdr(165, 24, {
+        ["vf"] = "@hwup:hwup,@vfg:vfg:fps=auto:max-fps=165",
+        ["blend-subtitles"] = "no",
+        ["hdr-compute-peak"] = "no",
+    }))
+    local api = player.api
+    api.enable()
+
+    local opts_before = player.count("set", "glsl-shader-opts")
+    local vfg_before = player.count("vf-command", "vfg", "out-fps")
+
+    player.props["blend-subtitles"] = "video"
+    player.observed["blend-subtitles"]("blend-subtitles", "video")
+    player.props["hdr-compute-peak"] = "yes"
+    player.observed["hdr-compute-peak"]("hdr-compute-peak", "yes")
+    player.props["video-sync"] = "audio"
+    player.observed["video-sync"]("video-sync", "audio")
+    player.props["interpolation"] = "no"
+    player.observed["interpolation"]("interpolation", "no")
+    player.props["tscale"] = "box"
+    player.observed["tscale"]("tscale", "box")
+
+    equal(player.props["blend-subtitles"], "no", "hdr-guard: re-enforces blend-subtitles=no")
+    equal(player.props["hdr-compute-peak"], "no", "hdr-guard: re-enforces hdr-compute-peak=no")
+    equal(player.props["video-sync"], "display-resample", "hdr-guard: re-enforces display-resample")
+    equal(player.props["interpolation"], "yes", "hdr-guard: re-enforces interpolation=yes")
+    equal(player.props["tscale"], "oversample", "hdr-guard: re-enforces tscale=oversample")
+    equal(player.count("set", "glsl-shader-opts"), opts_before,
+        "hdr-guard: does not rewrite glsl-shader-opts")
+    equal(player.count("vf-command", "vfg", "out-fps"), vfg_before,
+        "hdr-guard: does not retarget VFG")
+
+    api.disable()
+    equal(player.props["blend-subtitles"], "video", "hdr-guard: disable restores profile blend-subtitles")
+    equal(player.props["hdr-compute-peak"], "yes", "hdr-guard: disable restores profile hdr-compute-peak")
+    equal(player.props["video-sync"], "audio", "hdr-guard: disable restores audio sync")
+    -- Simulating mpv's own observer callback after restore while beam is off.
+    player.observed["blend-subtitles"]("blend-subtitles", "video")
+    equal(player.props["blend-subtitles"], "video", "hdr-guard: inactive once disabled")
+end
+
+do
+    -- POSIX mpv joins glsl-shaders with `:` when another shader is active
+    -- (e.g. `~~/CfL_Prediction.glsl:/.../crt-beam-sim.glsl`), and returns a
+    -- list table from get_property_native. disable() must remove only our entry.
+    for _, mode in ipairs({ "native", "string" }) do
+        local player = new_player(sdr(165, 24, {
+            ["glsl-shaders"] = "~~/CfL_Prediction.glsl",
+        }))
+        player.shader_sep = ":"
+        if mode == "native" then
+            player.native = { ["glsl-shaders"] = { "~~/CfL_Prediction.glsl" } }
+        end
+        player.api.enable()
+        player.api.disable()
+        equal(player.count("change-list", "glsl-shaders", "remove", "~~/shaders/crt-beam-sim.glsl"), 1,
+            mode .. ": disable removes only crt-beam-sim.glsl")
+        equal(player.props["glsl-shaders"], "~~/CfL_Prediction.glsl",
+            mode .. ": prior shader preserved after disable")
+    end
 end
 
 print("beam-sim tests passed")

@@ -363,9 +363,26 @@ end
 -- under /etc/mpv/scripts, while a hand install uses ~~/shaders; removing the
 -- entry we actually appended (instead of the constant) keeps both working.
 local function present_shader_path()
-    local list = mp.get_property("glsl-shaders", ""):gsub("%s+$", "")
-    for item in list:gmatch("[^,]+") do
-        if item:find(SHADER_NAME, 1, true) then return item end
+    local native = (type(mp.get_property_native) == "function")
+                   and mp.get_property_native("glsl-shaders", nil) or nil
+    if type(native) == "table" then
+        for _, item in ipairs(native) do
+            if type(item) == "string" and item:find(SHADER_NAME, 1, true) then
+                return item
+            end
+        end
+        return nil
+    end
+    -- String fallback: `:` on POSIX, `;` on Windows, `,` in CLI/tests.
+    local list = (mp.get_property("glsl-shaders", "") or ""):gsub("%s+$", "")
+    for group in list:gmatch("[^,;]+") do
+        if group:match("^%a:[\\/]") then
+            if group:find(SHADER_NAME, 1, true) then return group end
+        else
+            for item in group:gmatch("[^:]+") do
+                if item:find(SHADER_NAME, 1, true) then return item end
+            end
+        end
     end
     return nil
 end
@@ -520,6 +537,19 @@ local function ensure_subframes_rendered()
             or mp.get_property("hdr-compute-peak", "auto")
         mp.set_property("hdr-compute-peak", "no")
     end
+    -- Keep subtitles post-hook (`target->overlays` after PL_HOOK_OUTPUT): with
+    -- interpolation=yes, `blend-subtitles=yes/video` composites subtitles onto
+    -- `image->overlays` BEFORE `crt-beam-sim.glsl`, strobing crisp white text
+    -- and anti-aliased edges through the rolling beam (especially visible at
+    -- 165 Hz k=2 / 82.5 Hz) while forcing video-resolution glyph atlas slabs
+    -- and invalidating the frame-mixer cache on subtitle updates. `[HDR]`
+    -- auto-profiles commonly set `blend-subtitles=video`, so force "no" while
+    -- the beam is enabled and restore it on disable().
+    if mp.get_property("blend-subtitles", "no") ~= "no" then
+        saved["blend-subtitles"] = saved["blend-subtitles"]
+            or mp.get_property("blend-subtitles", "no")
+        mp.set_property("blend-subtitles", "no")
+    end
 end
 
 -- The rate VFG was configured with (0 = integer multiplier mode), read from the
@@ -551,11 +581,11 @@ local function enable()
     if not vfg_user_off and vfg_entry() and saved.vfg_out_fps == nil then
         saved.vfg_out_fps = configured_vfg_out_fps()
     end
+    ensure_subframes_rendered()
     active_shader_path = present_shader_path() or resolve_shader_path()
     if not shader_present() then
         mp.commandv("change-list", "glsl-shaders", "append", active_shader_path)
     end
-    ensure_subframes_rendered()
 
     local refresh, fps = recompute()
     -- apply_targets() may retarget VFG to display/k (float timestep). That
@@ -591,6 +621,7 @@ local function disable()
     restore_property("video-sync")
     restore_property("tscale")
     restore_property("hdr-compute-peak")
+    restore_property("blend-subtitles")
     restore_property("vo")
     -- Only touch VFG if this script was the one that retargeted it.
     if saved.vfg_out_fps and vfg_entry() then
@@ -726,6 +757,15 @@ local function on_file_loaded()
     on_video_reconfig()
 end
 
+-- Conditional auto-profiles (e.g. `[HDR]` triggering on the first PQ frame)
+-- can overwrite render/subtitle/peak options after enable() or in the same
+-- video-params/gamma notification batch; re-enforce them without triggering
+-- redundant shader/VFG retargeting.
+local function on_guarded_property()
+    if not state.on then return end
+    ensure_subframes_rendered()
+end
+
 mp.observe_property("video-params/gamma", "string", on_video_change)
 -- The output target decides transfer/peak_nits (see detect_output): watch only
 -- target gamma/max-luma and fallback output gamma, NOT whole video-out-params
@@ -735,6 +775,11 @@ mp.observe_property("video-target-params/gamma", "string", on_video_change)
 mp.observe_property("video-target-params/max-luma", "number", on_video_change)
 mp.observe_property("video-out-params/gamma", "string", on_video_change)
 mp.observe_property("display-fps", "number", on_video_change)
+mp.observe_property("blend-subtitles", "string", on_guarded_property)
+mp.observe_property("hdr-compute-peak", "string", on_guarded_property)
+mp.observe_property("video-sync", "string", on_guarded_property)
+mp.observe_property("interpolation", "string", on_guarded_property)
+mp.observe_property("tscale", "string", on_guarded_property)
 mp.register_event("file-loaded", on_file_loaded)
 mp.register_event("video-reconfig", on_video_reconfig)
 
