@@ -28,7 +28,7 @@
 
 pkgname=mpv-dovi-vfx-git
 pkgver=0.42.0_200_g7f505de186
-pkgrel=9
+pkgrel=10
 pkgdesc='mpv with Dolby Vision P7 FEL, NVIDIA VSR / TrueHDR / VFG filters (static libplacebo + FFmpeg)'
 arch=('x86_64')
 url='https://github.com/HyperRamzey/mpv-nvidia-ai-chain'
@@ -151,7 +151,7 @@ sha256sums=(
   'SKIP'
   'SKIP'
   'bb6d997763d18e9ea71de7f2277d4c9b65928e72b130b52b6dbfa64d99f7edbf'
-  'd506823792d46103196a337eb68312ba459d151550a6677e1ef45a0c08455da4'
+  '2e9d755b7114f4dac6e8ff2e864bc121d0eaf71036592fc5b2af171a375ad4e6'
 )
 
 pkgver() {
