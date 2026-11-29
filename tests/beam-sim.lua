@@ -222,9 +222,16 @@ do
     near(api.gain_for(120), 1.0, "gain: 120 Hz keeps full brightness")
     near(api.gain_for(nil), 1.0, "gain: unknown refresh keeps full brightness")
 
-    -- Modulation depth: full only where the sweep is far above flicker fusion.
-    near(api.strength_for(240), 1.0, "strength: 240 Hz runs full depth")
-    near(api.strength_for(220), 1.0, "strength: 220 Hz is the floor for full depth")
+    -- Modulation depth: full only where the sweep itself is above flicker fusion
+    -- (or spans most of the raster in one step). 240 Hz at default k=3 runs an
+    -- 80 Hz sweep, which is slower than 165 Hz's 82.5 Hz sweep and must drop to
+    -- half depth as well; pushing sweep to >= 110 Hz (e.g. k=2 at 240 Hz)
+    -- restores full depth.
+    near(api.strength_for(240), 1 / 3, "strength: 240 Hz default 80 Hz (k=3) scales as 1/k")
+    near(api.strength_for(240, 120), 1.0, "strength: 240 Hz k=2 (120 Hz sweep) runs full depth")
+    near(api.strength_for(240, 110), 1.0, "strength: 110 Hz sweep is the floor for full depth")
+    near(api.strength_for(240, 80), 1 / 3, "strength: k=3 at 240 Hz (80 Hz) stays 1/3 depth")
+    near(api.strength_for(240, 60), 0.25, "strength: k=4 at 240 Hz (60 Hz) hits 0.25 floor")
     near(api.strength_for(165), 0.5, "strength: 165 Hz runs half depth")
     near(api.strength_for(120), 0.5, "strength: 120 Hz runs half depth")
     near(api.strength_for(nil), 0.5, "strength: unknown refresh runs half depth")
@@ -283,7 +290,7 @@ do
     contains(opts_of(player), "crt-beam-sim/gamma=2.200", "enable: SDR gamma pushed")
     contains(opts_of(player), "crt-beam-sim/transfer=sdr", "enable: SDR transfer pushed")
     contains(opts_of(player), "crt-beam-sim/peak_nits=", "enable: peak nits pushed")
-    contains(opts_of(player), "crt-beam-sim/strength=1.000", "enable: full depth on 240 Hz")
+    contains(opts_of(player), "crt-beam-sim/strength=0.333", "enable: 1/3 depth on 240 Hz (80 Hz sweep)")
     contains(opts_of(player), "nlmeans/strength=2", "enable: foreign option kept")
     contains(player.osd, "Beam ON", "enable: OSD announces")
     contains(player.osd, "MPRT", "enable: OSD reports persistence")
@@ -364,8 +371,10 @@ do
 
     -- Compositor flips to SDR: the hook now gets tone-mapped display codes, so
     -- decoding them as PQ would darken the picture badly (measured: 255 -> 181).
+    equal(player.observed["video-out-params"], nil,
+        "observers: native video-out-params must not be watched (DoVi flush spam)")
     player.props["video-out-params/gamma"] = "bt.1886"
-    player.observed["video-out-params"]("video-out-params", {})
+    player.observed["video-out-params/gamma"]("video-out-params/gamma", "bt.1886")
     contains(opts_of(player), "crt-beam-sim/transfer=sdr", "hdr->sdr: transfer follows the target")
     contains(opts_of(player), "crt-beam-sim/gamma=2.200", "hdr->sdr: linear-light budget back")
 end
@@ -381,6 +390,7 @@ do
     local api = player.api
     api.enable()
     equal(api.state.subframes, 3, "tuning: 240 Hz starts at 3 (80 Hz sweep)")
+    near(api.state.strength, 1 / 3, "tuning: 240 Hz starts at 1/3 depth (80 Hz sweep)")
 
     player.bindings["beam-subframes-cycle"]()
     equal(api.state.subframes, 4, "tuning: cycle steps 3 -> 4")
@@ -428,7 +438,9 @@ do
 
     -- Modulation depth: the knob that makes a latched band faint without
     -- moving it and without changing brightness (the time average is exact).
-    equal(api.state.strength, 1.0, "strength: full depth by default on 240 Hz")
+    -- At this point subframes was cycled to 2 (240/2 = 120 Hz sweep >= 110 Hz),
+    -- so auto strength stepped up to 1.0.
+    equal(api.state.strength, 1.0, "strength: full depth while subframes=2 (120 Hz sweep)")
     player.messages["beam"]("strength", "0.3")
     near(api.state.strength, 0.3, "strength: set from a message")
     equal(api.state.strength_auto, false, "strength: manual disables auto")
@@ -439,7 +451,7 @@ do
     near(api.state.strength, 0.0, "strength: clamps at 0.0")
     player.messages["beam"]("strength")
     equal(api.state.strength_auto, true, "strength: bare message returns to auto")
-    near(api.state.strength, 1.0, "strength: auto is full depth on 240 Hz")
+    near(api.state.strength, 1.0, "strength: auto keeps full depth for 120 Hz sweep")
 
     player.bindings["beam-gain-auto"]()
     equal(api.state.gain_auto, true, "tuning: auto gain back on")
@@ -448,6 +460,7 @@ do
     player.bindings["beam-subframes-auto"]()
     equal(api.state.subframes_auto, true, "tuning: auto subframes back on")
     equal(api.state.subframes, 3, "tuning: auto subframes recomputed from target sweep (72 Hz)")
+    near(api.state.strength, 1 / 3, "tuning: back to 80 Hz sweep returns strength to 1/3")
 
     player.bindings["beam-direction-cycle"]()
     equal(api.state.scan_direction, "bottom2top", "tuning: direction advances")
@@ -630,6 +643,29 @@ do
     player.props["target-peak"] = 630
     tr, peak = player.api.detect_output()
     equal(peak, 630, "detect_output: 10000 sentinel ignored, target-peak used")
+
+    -- video-target-params (vo->target_params) must take precedence over
+    -- video-out-params (pre-tonemap VO input / dynamic DoVi RPU metadata).
+    player.props["video-out-params/gamma"] = "pq"
+    player.props["video-out-params/max-luma"] = 1000.6
+    player.props["video-target-params/gamma"] = "pq"
+    player.props["video-target-params/max-luma"] = 203
+    tr, peak = player.api.detect_output()
+    equal(tr, "pq", "detect_output: target-params PQ takes precedence")
+    equal(peak, 203, "detect_output: DoVi 1000.6 VO input must not shadow 203 target peak")
+
+    -- Sentinel 10000 on video-target-params must fall back to target-peak,
+    -- NOT leak video-out-params/max-luma (1000.6).
+    player.props["video-target-params/max-luma"] = 10000
+    player.props["target-peak"] = 700
+    tr, peak = player.api.detect_output()
+    equal(peak, 700, "detect_output: target-params 10000 sentinel uses target-peak, not VO input")
+
+    -- SDR target on video-target-params overrides PQ video-out-params.
+    player.props["video-target-params/gamma"] = "bt.1886"
+    tr, peak = player.api.detect_output()
+    equal(tr, "sdr", "detect_output: target-params SDR beats out-params PQ")
+    equal(peak, 100, "detect_output: target-params SDR returns reference white")
 end
 
 do
@@ -648,6 +684,88 @@ do
     player.api.disable()
     equal(player.count("change-list", "glsl-shaders", "remove", shader), 1,
         "packaged: disable removes the entry it appended")
+end
+
+do
+    -- Redundant observer notifications (e.g. dynamic metadata or repeat ticks
+    -- with unchanged target/rate) must NOT spam set glsl-shader-opts or
+    -- vf-command out-fps, while actual target changes update opts and explicit
+    -- `beam retarget` still forces VFG re-targeting.
+    local player = new_player(sdr(240, 24, {
+        ["vf"] = "@hwup:hwup,@vfg:vfg:fps=auto:max-fps=240",
+        ["video-out-params/gamma"] = "pq",
+        ["video-out-params/max-luma"] = 1000.6,
+        ["video-target-params/gamma"] = "pq",
+        ["video-target-params/max-luma"] = 203,
+    }))
+    player.api.enable()
+    equal(player.count("vf-command", "vfg", "out-fps", "80"), 1,
+        "dedup: initial out-fps 80 sent once")
+    equal(player.count("set", "glsl-shader-opts"), 1,
+        "dedup: initial glsl-shader-opts sent once")
+    contains(opts_of(player), "crt-beam-sim/peak_nits=203.0",
+        "dedup: target max-luma 203 used instead of 1000.6")
+
+    player.observed["video-params/gamma"]("video-params/gamma", "pq")
+    player.observed["video-target-params/max-luma"]("video-target-params/max-luma", 203)
+    player.observed["display-fps"]("display-fps", 240)
+    equal(player.count("vf-command", "vfg", "out-fps", "80"), 1,
+        "dedup: unchanged observer ticks do not re-send vf-command")
+    equal(player.count("set", "glsl-shader-opts"), 1,
+        "dedup: unchanged observer ticks do not rewrite glsl-shader-opts")
+
+    -- Genuine target-peak change updates shader opts without disturbing VFG.
+    player.props["video-target-params/max-luma"] = 654
+    player.observed["video-target-params/max-luma"]("video-target-params/max-luma", 654)
+    equal(player.count("set", "glsl-shader-opts"), 2,
+        "dedup: genuine target max-luma change updates shader opts")
+    contains(opts_of(player), "crt-beam-sim/peak_nits=654.0",
+        "dedup: updated peak_nits pushed")
+    equal(player.count("vf-command", "vfg", "out-fps", "80"), 1,
+        "dedup: peak change does not re-issue identical VFG out-fps")
+
+    -- Explicit `beam sweep 120` on 240 Hz steps to k=2, strength=1.0, out-fps=120.
+    player.messages["beam"]("sweep", "120")
+    equal(player.api.state.subframes, 2, "sweep 120 on 240 Hz picks k=2")
+    near(player.api.state.strength, 1.0, "sweep 120 runs full strength")
+    equal(player.count("vf-command", "vfg", "out-fps", "120"), 1,
+        "sweep 120 retargets VFG to 120 fps")
+end
+
+do
+    -- beam retarget re-applies out-fps when active (e.g. after vfg-toggle ON)
+    -- and is a no-op when beam-sim is off.
+    local player = new_player(sdr(165, 24, {
+        ["vf"] = "@hwup:hwup,@vfg:vfg:fps=auto:max-fps=165",
+    }))
+    local before = #player.calls
+    player.messages.beam("retarget")
+    equal(#player.calls, before, "retarget while beam off does nothing")
+
+    player.api.enable()
+    local calls_before_retarget = #player.calls
+    player.messages.beam("retarget")
+    assert(#player.calls > calls_before_retarget, "retarget while beam on re-applies VFG target")
+    near(last_out_fps(player), 82.5, "retarget restores display/k out-fps", 1e-4)
+
+    -- vfg-off prevents video-reconfig / display-fps / disable from pushing
+    -- out-fps onto a user-paused VFG filter until beam retarget clears it.
+    local outfps_count = player.count("vf-command", "vfg", "out-fps")
+    player.messages.beam("vfg-off")
+    player.events["video-reconfig"]()
+    player.observed["display-fps"]("display-fps", 240)
+    equal(player.count("vf-command", "vfg", "out-fps"), outfps_count,
+        "vfg-off: background reconfig/display-fps must not re-enable VFG")
+    player.api.disable()
+    equal(player.count("vf-command", "vfg", "out-fps"), outfps_count,
+        "vfg-off: beam disable must not restore out-fps on paused VFG")
+
+    player.api.enable()
+    equal(player.count("vf-command", "vfg", "out-fps"), outfps_count,
+        "vfg-off: beam enable stays paused until retarget")
+    player.messages.beam("retarget")
+    equal(player.count("vf-command", "vfg", "out-fps"), outfps_count + 1,
+        "retarget clears vfg-off and retargets VFG")
 end
 
 print("beam-sim tests passed")

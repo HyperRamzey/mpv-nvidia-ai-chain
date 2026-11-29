@@ -75,6 +75,12 @@ local state = {
 
 -- Saved player state, restored on disable.
 local saved = {}
+-- Last out-fps string pushed to @vfg so redundant observer ticks do not
+-- re-send the identical command; cleared on enable, disable, and reconfig.
+local last_vfg_out_fps = nil
+-- Set when the user explicitly turns VFG off via nr-toggle (`vfg-toggle`),
+-- preventing background retarget events from silently re-enabling VFG.
+local vfg_user_off = false
 
 local function clamp(v, lo, hi)
     if v < lo then return lo end
@@ -196,28 +202,29 @@ end
 
 -- Modulation depth, i.e. how far the beam output may swing away from the plain
 -- sample-and-hold picture. Full depth is the reference's effect, and it is only
--- honest where the sweep is far above flicker fusion: the reference's floor is
--- 240 Hz (FRAMES_PER_HZ 4 -> 60 Hz sweep, four raster positions, a 240 Hz
--- animation). At 165 Hz the fastest sweep is display/2 = 82.5 Hz with two
--- fixed raster positions, and a full-depth edge there is read as a latched
--- band rather than as clarity. Half depth keeps a real share of the clarity
--- gain while the band stays under that threshold; the user can override it with
--- `beam strength <0..1>`.
-local FULL_STRENGTH_HZ = 220
-local LOW_HZ_STRENGTH  = 0.5
--- A sub-two sweep is the second full-depth case: with k = 1.147 the raster
--- moves 87% of the screen every refresh, so the modulation is a narrow, fast
--- arc instead of a latched half-screen edge, and halving it only halves the
--- clarity gain. Keep the display-rate rule (the reference's 240 Hz floor) for
--- everything else; the sweep argument is optional so old callers still work.
-local FAST_SWEEP_FRACTION = 0.8
+-- clean where the sweep itself is well above flicker fusion: at 165 Hz k = 2 is
+-- an 82.5 Hz sweep and at 240 Hz k = 3 is an 80.0 Hz sweep (slower, with three
+-- zone boundaries instead of two). Inside the active 1/k zone a pulse packs up
+-- to k * p photons, so keeping peak-to-trough step ~1.0 * p below fusion scales
+-- strength as 1 / k (0.50 at k=2, 0.333 at k=3) unless the sweep is >= 110 Hz,
+-- the sub-two fast-arc threshold (`>= 0.8 * refresh`) applies, or the user
+-- overrides via `beam strength <0..1>`.
+local FULL_STRENGTH_SWEEP_HZ = 110
+local LOW_HZ_STRENGTH        = 0.5
+local MIN_AUTO_STRENGTH      = 0.25
+local FAST_SWEEP_FRACTION    = 0.8
 local function strength_for(refresh, sweep)
-    if type(refresh) ~= "number" then return LOW_HZ_STRENGTH end
-    if refresh >= FULL_STRENGTH_HZ then return 1.0 end
-    if type(sweep) == "number" and sweep >= FAST_SWEEP_FRACTION * refresh then
-        return 1.0
+    if type(refresh) ~= "number" or refresh <= 0 then return LOW_HZ_STRENGTH end
+    local k
+    if type(sweep) == "number" and sweep > 0 then
+        k = refresh / sweep
+    else
+        k = subframes_for(refresh)
+        sweep = refresh / k
     end
-    return LOW_HZ_STRENGTH
+    if sweep >= FULL_STRENGTH_SWEEP_HZ then return 1.0 end
+    if sweep >= FAST_SWEEP_FRACTION * refresh then return 1.0 end
+    return clamp(1.0 / math.max(k, 2.0), MIN_AUTO_STRENGTH, LOW_HZ_STRENGTH)
 end
 
 local function fmt(v, digits)
@@ -309,16 +316,22 @@ end
 --   * SDR target: mpv tone-mapped everything (including whatever truehdr
 --     produced upstream) to the target curve before the hook, so the codes are
 --     display codes and transfer must be sdr.
--- Reading video-out-params is what tells these apart; the source's or the
--- chain's transfer cannot, which is why an earlier version mis-decoded a
--- tone-mapped frame as PQ and lost most of the brightness.
+-- Reading video-target-params tells HDR target apart from VO input: on Dolby
+-- Vision content video-out-params reflects the upstream pre-tonemap VO input
+-- (including per-shot dynamic RPU max-luma), whereas video-target-params is
+-- the actual post-tonemap output space entering the OUTPUT hook. Fall back to
+-- video-out-params only when video-target-params is empty (older builds / tests).
 local function detect_output()
-    local out_gamma = mp.get_property("video-out-params/gamma", "")
+    local tgt_gamma = mp.get_property("video-target-params/gamma", "")
+    local has_target = tgt_gamma ~= ""
+    local prefix = has_target and "video-target-params/" or "video-out-params/"
+    local out_gamma = has_target and tgt_gamma
+                      or mp.get_property("video-out-params/gamma", "")
     if out_gamma == "pq" or out_gamma == "smpte2084" then
         -- max-luma is the peak the target/compositor reports, but a bare PQ
         -- target (no HDR compositor) reports the encoding ceiling 10000, which
         -- is not a display peak; anything that high falls through to target-peak.
-        local peak = mp.get_property_number("video-out-params/max-luma", 0)
+        local peak = mp.get_property_number(prefix .. "max-luma", 0)
         if type(peak) ~= "number" or peak <= 0 or peak >= 9900 then
             peak = mp.get_property_number("target-peak", 0)
         end
@@ -378,8 +391,11 @@ local function resolve_shader_path()
 end
 
 local function apply_opts()
-    mp.set_property("glsl-shader-opts",
-        merge_opts(mp.get_property("glsl-shader-opts", "") or "", state))
+    local current = mp.get_property("glsl-shader-opts", "") or ""
+    local merged = merge_opts(current, state)
+    if merged ~= current then
+        mp.set_property("glsl-shader-opts", merged)
+    end
 end
 
 -- Pick subframes, gain and gamma from the current display and source.
@@ -436,12 +452,16 @@ end
 -- multipliers cannot hit 165/2 = 82.5 or 165/1.147 = 143.856, so this is the
 -- only way to get one beam sweep per generated frame on a 165 Hz panel.
 local function retarget_vfg(refresh, k)
-    if not vfg_entry() then return false end
+    if vfg_user_off or not vfg_entry() then return false end
     if type(refresh) ~= "number" or refresh < 20 or not k or k < MIN_SUBFRAMES then
         return false
     end
     local target = refresh / k
-    mp.commandv("vf-command", "vfg", "out-fps", string.format("%.17g", target))
+    local target_str = string.format("%.17g", target)
+    if target_str ~= last_vfg_out_fps then
+        last_vfg_out_fps = target_str
+        mp.commandv("vf-command", "vfg", "out-fps", target_str)
+    end
     return true
 end
 
@@ -520,6 +540,7 @@ end
 local function enable()
     if state.on then return end
     state.on = true
+    last_vfg_out_fps = nil
 
     saved["glsl-shader-opts"] = mp.get_property("glsl-shader-opts", "")
     -- The configured VFG rate has to come back when the beam goes off: after
@@ -527,7 +548,7 @@ local function enable()
     -- leaving it there would keep a later beam-less playback at that rate.
     -- 0 means "no timestep target" (integer multiplier mode), which is what a
     -- chain that only sets fps/max-fps reports.
-    if vfg_entry() and saved.vfg_out_fps == nil then
+    if not vfg_user_off and vfg_entry() and saved.vfg_out_fps == nil then
         saved.vfg_out_fps = configured_vfg_out_fps()
     end
     active_shader_path = present_shader_path() or resolve_shader_path()
@@ -576,6 +597,7 @@ local function disable()
         mp.commandv("vf-command", "vfg", "out-fps", saved.vfg_out_fps)
     end
     saved = {}
+    last_vfg_out_fps = nil
     osd("Beam OFF", 1.5)
 end
 
@@ -691,14 +713,30 @@ local function on_video_change()
     apply_targets()
 end
 
+-- Filter-chain rebuilds (file-loaded, video-reconfig, beam retarget) can drop
+-- VFG or reset its out-fps back to integer mode, so force re-targeting.
+local function on_video_reconfig()
+    if not state.on then return end
+    last_vfg_out_fps = nil
+    on_video_change()
+end
+
+local function on_file_loaded()
+    vfg_user_off = false
+    on_video_reconfig()
+end
+
 mp.observe_property("video-params/gamma", "string", on_video_change)
--- The output target decides transfer/peak_nits (see detect_output): it is only
--- known once the VO is configured, and it changes when the compositor flips
--- between SDR and HDR.
-mp.observe_property("video-out-params", "native", on_video_change)
+-- The output target decides transfer/peak_nits (see detect_output): watch only
+-- target gamma/max-luma and fallback output gamma, NOT whole video-out-params
+-- ("native") which updates on every Dolby Vision shot RPU change and would
+-- repeatedly retarget VFG and flush the gpu-next renderer cache.
+mp.observe_property("video-target-params/gamma", "string", on_video_change)
+mp.observe_property("video-target-params/max-luma", "number", on_video_change)
+mp.observe_property("video-out-params/gamma", "string", on_video_change)
 mp.observe_property("display-fps", "number", on_video_change)
-mp.register_event("file-loaded", on_video_change)
-mp.register_event("video-reconfig", on_video_change)
+mp.register_event("file-loaded", on_file_loaded)
+mp.register_event("video-reconfig", on_video_reconfig)
 
 mp.add_key_binding(nil, "beam-toggle", toggle)
 mp.add_key_binding(nil, "beam-on", enable)
@@ -722,6 +760,13 @@ mp.register_script_message("beam", function(cmd, arg1)
         enable()
     elseif cmd == "off" then
         disable()
+    elseif cmd == "vfg-off" then
+        vfg_user_off = true
+        saved.vfg_out_fps = nil
+        last_vfg_out_fps = nil
+    elseif cmd == "retarget" then
+        vfg_user_off = false
+        on_video_reconfig()
     elseif cmd == "sweep" then
         local hz = tonumber(arg1)
         if hz and hz > 0 then

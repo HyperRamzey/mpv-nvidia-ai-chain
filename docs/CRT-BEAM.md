@@ -111,14 +111,23 @@ an aged ghost behind it.
   shader needs the transfer function of what the `OUTPUT` hook actually receives.
   That is the **target**, not the chain: `transfer=pq` decodes and re-encodes
   with the real ST.2084 curve, `transfer=sdr` with a pure power curve.
-  `detect_output()` therefore reads `video-out-params/gamma`:
-  with `vo=gpu-next` + `target-colorspace-hint=yes` (the shipped `mpv.conf`) the
-  target is PQ and the hook gets ST.2084 codes; with a tone-mapped SDR target the
-  hook gets display codes and `transfer=pq` would decode them as PQ and darken
-  the picture badly (measured: a 630-nit band collapsed from code 255 to 181).
-  `peak_nits` is the target peak: `video-out-params/max-luma` when the compositor
-  reports a real one (e.g. 654), else `target-peak`, else 1000 — a bare PQ target
-  reports the 10000-nit encoding ceiling, which is not a display peak.
+  `detect_output()` therefore reads `video-target-params/gamma` (falling back
+  to `video-out-params/gamma` only when `video-target-params` is empty — on
+  Dolby Vision `video-out-params` carries the pre-tonemap VO input and dynamic
+  shot metadata, whereas `video-target-params` is the actual output entering
+  `HOOK OUTPUT`): with `vo=gpu-next` + `target-colorspace-hint=yes` (the
+  shipped `mpv.conf`) the target is PQ and the hook gets ST.2084 codes; with a
+  tone-mapped SDR target the hook gets display codes and `transfer=pq` would
+  decode them as PQ and darken the picture badly (measured: a 630-nit band
+  collapsed from code 255 to 181). `peak_nits` is the target peak:
+  `video-target-params/max-luma` when the compositor reports a real one (e.g.
+  654), else `target-peak`, else 1000 — a bare PQ target reports the
+  10000-nit encoding ceiling, which is not a display peak. In PQ mode the
+  shader anchors the baseline emission ceiling at SDR diffuse white (`203`
+  nits = `203 / peak_nits`) and raises it per pixel above `203` nits, so diffuse
+  midtones do not crush into tiny sub-refresh flashes on high-peak or
+  Wayland-scaled targets while highlights keep their full nits without
+  clipping.
 - **Fullscreen**, ideally direct scanout. Anything that makes the compositor skip
   or duplicate a present makes the beam stall or jump.
 
@@ -176,15 +185,18 @@ rounding it has no correct integer answer.
 The beam's sweep integral already equals the source, so blending the beam output
 toward the unmodulated picture keeps brightness and the time average exact and
 scales only how deeply the scan modulates. That is `strength` (0 = plain
-sample-and-hold, 1 = full rolling beam); the lua asks for **0.5 below ~220 Hz**
-and 1.0 above, because at 165 Hz the band edge is a single fixed boundary that
-some viewers latch onto as a line. The second full-depth case is a fast sub-two
-sweep: when the sweep rate is at least 0.8 of the refresh (x6: 144 of 165 Hz),
-the arc is narrow and moves most of the screen every refresh, so half depth only
-halves the gain; `strength_for` returns 1.0 there. Measured on the 165 Hz panel
-at k = 2, paused frame, row-profile peak-to-peak versus no shader: 34.1 code
-values at 1.0, 12.6 at 0.5, 0.01 at 0.0. At k = 1.147 the same measure is 0.224
-(normalized) at 1.0 and 0.055 at 0.5. `beam strength <0..1>` overrides it live.
+sample-and-hold, 1 = full rolling beam). Full depth (`1.0`) is used once the
+**sweep rate itself** is well above flicker fusion (`>= 110 Hz`, e.g. `k = 2` on
+240 Hz -> 120 Hz) or in a fast sub-two sweep (`>= 0.8` of the refresh, e.g. x6:
+144 of 165 Hz), where the arc is narrow and moves most of the screen every
+refresh. Below 110 Hz (82.5 Hz at 165 Hz `k = 2`, 80 Hz at 240 Hz `k = 3`),
+`strength_for` scales modulation as `clamp(1 / k, 0.25, 0.5)` (`0.50` at
+`k = 2`, `0.333` at `k = 3`) so the active pulse excursion step stays ~`1.0 * p`
+instead of letting `3x` pulses carve visible rolling zone boundaries. Measured
+on the 165 Hz panel at k = 2, paused frame, row-profile peak-to-peak versus no
+shader: 34.1 code values at 1.0, 12.6 at 0.5, 0.01 at 0.0. At k = 1.147 the
+same measure is 0.224 (normalized) at 1.0 and 0.055 at 0.5. `beam strength
+<0..1>` overrides it live.
 
 ### Two properties are forced while the beam is on
 

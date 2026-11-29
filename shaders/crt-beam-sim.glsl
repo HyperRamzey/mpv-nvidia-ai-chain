@@ -102,9 +102,11 @@
 //                   Here it caps how much of beam_headroom is used, so lowering
 //                   it lengthens the emission window instead of dimming the
 //                   picture. 1.0 (default) = use the full headroom.
-//   beam_headroom   PQ only: how far above peak_nits the beam may flash. 1.0
-//                   never exceeds the tone-mapped peak; 1.5 flashes at up to
-//                   1.5x for 2/3 of the persistence. SDR is pinned to 1.0.
+//   beam_headroom   PQ only: flash intensity multiplier above the baseline ceiling
+//                   (diffuse 203 nits for SDR-range tones, pixel intensity above).
+//                   1.0 keeps diffuse pixels near 203 nits and highlights at
+//                   their metadata nits; 1.5 flashes at 1.5x for 2/3 of the
+//                   persistence. SDR is pinned to 1.0.
 //   chroma_balance  1 (default): one emission window per pixel, set by its
 //                   brightest channel, with each channel emitting at its own
 //                   intensity inside it -- hue is identical in every refresh, no
@@ -116,7 +118,9 @@
 //                   the time average (and therefore brightness) exact and only
 //                   scales the scan depth, so it is the way to make a latched
 //                   band faint without dimming the picture or moving the band.
-//                   scripts/beam-sim.lua asks for 0.5 below ~220 Hz.
+//                   scripts/beam-sim.lua scales below 110 Hz sweeps as 1/k
+//                   (0.50 at k=2, 0.333 at k=3, floor 0.25) when below 0.8 of
+//                   the refresh.
 //   gamma           display gamma for the linear-light budget: 2.2 for a
 //                   standard sRGB SDR output, 2.4 recommended by the reference,
 //                   1.0 to work on raw code values (PQ/HLG, approximate).
@@ -249,7 +253,7 @@ float pq_from_nits(float nits)
 float bbs_decode(float c)
 {
     if (transfer == 1)
-        return clamp(pq_to_nits(c) / max(peak_nits, 1.0), 0.0, 1.0);
+        return max(pq_to_nits(c) / max(peak_nits, 1.0), 0.0);
     c = max(c, 0.0);
     return (gamma <= 1.001) ? c : pow(c, gamma);
 }
@@ -260,6 +264,27 @@ float bbs_encode(float c)
         return pq_from_nits(max(c, 0.0) * max(peak_nits, 1.0));
     c = max(c, 0.0);
     return (gamma <= 1.001) ? c : pow(c, 1.0 / gamma);
+}
+
+// Per-pixel emission budget (duration in refreshes, intensity, and ceiling).
+// In HDR PQ, diffuse SDR-range tones (0..203 nits) keep their baseline flash
+// ceiling at 203 nits (`diffuse`) instead of `peak_nits`, so faces and dark
+// surfaces still span real phosphor overlaps rather than flashing for <10% of
+// a refresh at peak luminance. Highlights above diffuse raise the ceiling to
+// their own intensity so they emit across the sweep without clipping.
+void bbs_budget(vec3 p, float diffuse, float scale, float k,
+                out vec3 emit, out vec3 inten, out float h_px)
+{
+    float mc = max(max(p.r, p.g), p.b);
+    h_px = ((transfer == 1) ? max(diffuse, mc) : 1.0) * scale;
+    if (chroma_balance == 1) {
+        float w = clamp(mc * k / h_px, 0.0, k);
+        emit = vec3(w);
+        inten = (w > 1e-6 && mc > 1e-7) ? min(p * (h_px / mc), vec3(h_px)) : vec3(0.0);
+    } else {
+        emit = clamp(p * k / h_px, vec3(0.0), vec3(k));
+        inten = vec3(h_px);
+    }
 }
 
 vec4 hook()
@@ -326,56 +351,20 @@ vec4 hook()
     vec3 pc = vec3(bbs_decode(src.r), bbs_decode(src.g), bbs_decode(src.b));
     vec3 pp = vec3(bbs_decode(src_prev.r), bbs_decode(src_prev.g), bbs_decode(src_prev.b));
 
-    // Beam intensity relative to peak_nits. Light is conserved exactly:
-    //
-    //     intensity * emission_time == p * k      (over one sweep)
-    //
-    // For a given intensity H the emission window is therefore
-    //
-    //     d = p * k / H        (refreshes)
-    //
-    // and MPRT == d, so a higher H means a shorter, brighter flash: same
-    // average nits (Talbot-Plateau, i.e. the source metadata is preserved),
-    // less persistence. H = 1.0 never asks the panel for more than the tone
-    // mapped peak, so nothing can clip; H > 1 uses whatever headroom the panel
-    // has above peak_nits and flashes proportionally harder. SDR has no
-    // headroom above white, so beam_headroom is ignored there; gain_vs_blur
-    // still applies and may take H below 1.0 (dimming pixels brighter than H,
-    // see the parameter notes at the top). Do not clamp it back up to 1.0:
-    // that made the control dead at the default beam_headroom = 1.0.
-    float headroom = (transfer == 1) ? clamp(beam_headroom, 1.0, 8.0) : 1.0;
-    headroom *= clamp(gain_vs_blur, 0.01, 1.0);
+    // Reference SDR paper white inside an HDR PQ stream (PL_COLOR_SDR_WHITE =
+    // 203 nits, also preserved under Wayland per-display luminance scaling).
+    // Pinning the baseline PQ ceiling to max(diffuse, max_channel) keeps normal
+    // 0..203 nits midtones from flashing at full peak_nits for tiny fractions
+    // of a refresh (which turns non-active raster zones pitch black) while
+    // preserving specular highlights above 203 nits without clipping.
+    float diffuse = (transfer == 1) ? clamp(203.0 / max(peak_nits, 1.0), 0.01, 1.0) : 1.0;
+    float mult = clamp(gain_vs_blur, 0.01, 1.0)
+               * ((transfer == 1) ? clamp(beam_headroom, 1.0, 8.0) : 1.0);
 
-    // Colour-balanced (chroma_balance = 1, default): one emission window for the
-    // whole pixel, driven by its brightest channel, with each channel emitting
-    // at its own intensity inside that window. The ratios between the channels
-    // are then identical in every refresh, so the hue is preserved exactly and
-    // there is no chroma ghosting -- the artefact that makes the picture look
-    // dulled/washed when each channel is given its own persistence (the
-    // reference added "colour balanced variable MPRT" for the same reason).
-    //
-    // chroma_balance = 0: per-channel windows, i.e. maximum blur reduction for
-    // the bright channel at the cost of temporal colour separation.
-    //
-    // The current and previous content each carry their own budget, so each
-    // gets its own window and intensity. (The previous budget is what the
-    // phosphor was excited with one sweep ago; its emission is the part still
-    // visible at the retrace seam.)
     vec3 emit_c, inten_c, emit_p, inten_p;
-    if (chroma_balance == 1) {
-        float wc = clamp(max(max(pc.r, pc.g), pc.b) * k / headroom, 0.0, k);
-        emit_c = vec3(wc);
-        inten_c = (wc > 1e-6) ? clamp(pc * k / wc, vec3(0.0), vec3(headroom)) : vec3(0.0);
-
-        float wp = clamp(max(max(pp.r, pp.g), pp.b) * k / headroom, 0.0, k);
-        emit_p = vec3(wp);
-        inten_p = (wp > 1e-6) ? clamp(pp * k / wp, vec3(0.0), vec3(headroom)) : vec3(0.0);
-    } else {
-        emit_c = clamp(pc * k / headroom, vec3(0.0), vec3(k));
-        inten_c = vec3(headroom);
-        emit_p = clamp(pp * k / headroom, vec3(0.0), vec3(k));
-        inten_p = vec3(headroom);
-    }
+    float h_c, h_p;
+    bbs_budget(pc, diffuse, mult, k, emit_c, inten_c, h_c);
+    bbs_budget(pp, diffuse, mult, k, emit_p, inten_p, h_p);
 
     float tube_frame = tube_pos * k;
 
@@ -409,15 +398,15 @@ vec4 hook()
 
     // Different content cycles can overlap in the same refresh at the seam;
     // the panel cannot flash past the configured headroom.
-    lit = min(lit, vec3(headroom));
+    lit = min(lit, vec3(max(h_c, h_p)));
 
     // Modulation depth. The sweep integral already equals the source, so
     // blending toward the unmodulated sample-and-hold picture changes neither
     // brightness nor the time average -- it scales only how deeply the scan
     // modulates, and with it both the clarity gain and the visibility of the
-    // beam edge. On a 165 Hz panel (two raster positions, 82.5 Hz sweep) the
-    // edge is above flicker fusion for the panel but not for every viewer, so
-    // scripts/beam-sim.lua lowers this below ~220 Hz instead of pretending.
+    // beam edge. Sweeps below fusion (e.g. 82.5 Hz at 165 Hz or 80 Hz at
+    // 240 Hz) keep fixed zone boundaries that viewers latch onto as bands, so
+    // scripts/beam-sim.lua lowers this below 110 Hz sweeps.
     lit = mix(pc, lit, clamp(strength, 0.0, 1.0));
 
     return vec4(bbs_encode(lit.r), bbs_encode(lit.g), bbs_encode(lit.b), src.a);
