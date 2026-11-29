@@ -14,8 +14,14 @@ local PID    = tostring(utils.getpid())
 -- Active state
 local nr_on = false
 local current_passes = 1
-local busy  = false
+local want_on = false
+local want_passes = 1
+local want_force_stop = false
+local in_flight = false
+local helper_started = false
+local poll_timer = nil
 local last_cmd = -10
+local cached_shm_path = nil
 
 local PROFILES = { "faithful", "natural", "cinematic", "extreme" }
 local SCALES   = { 0.25, 0.50, 0.65, 0.75, 1.00 }
@@ -174,77 +180,205 @@ local function sync_all_settings()
     send_dlssnr("automask", state.automask)
 end
 
-local function enable(passes_target)
-    local p = passes_target or current_passes
-    if p <= 0 then p = 1 end
-    current_passes = p
+local SHM_MAGIC          = 0x32524E47
+local SHM_VERSION        = 20
+local SHM_HELPER_RUNNING = 4
+local HELPER_POLL_SEC    = 0.1
+local HELPER_WAIT_MAX    = 15.0
 
-    if busy then return end
+local function read_u32le(s, off1)
+    local b1, b2, b3, b4 = s:byte(off1, off1 + 3)
+    if not b4 then return nil end
+    return b1 + b2 * 256 + b3 * 65536 + b4 * 16777216
+end
 
-    if nr_on then
-        busy = true
+local function resolve_shm_path()
+    local env_shm = os.getenv("DLSSNR_SHM")
+    if env_shm and env_shm ~= "" then
+        cached_shm_path = env_shm
+        return cached_shm_path
+    end
+    if cached_shm_path then return cached_shm_path end
+    local uid = os.getenv("UID")
+    if not uid or uid == "" then
+        local rt = os.getenv("XDG_RUNTIME_DIR") or ""
+        uid = rt:match("/run/user/(%d+)$")
+    end
+    if (not uid or uid == "") and mp.command_native then
+        local res = mp.command_native({
+            name           = "subprocess",
+            args           = { "id", "-u" },
+            playback_only  = false,
+            capture_stdout = true,
+            capture_stderr = false,
+        })
+        if res and res.status == 0 and res.stdout then
+            uid = res.stdout:match("(%d+)")
+        end
+    end
+    if uid and uid ~= "" then
+        cached_shm_path = "/tmp/dlssnr-" .. uid .. "/shm.bin"
+        return cached_shm_path
+    end
+    return nil
+end
+
+local function helper_shm_ready()
+    local path = resolve_shm_path()
+    if not path then return false end
+    local f = io.open(path, "rb")
+    if not f then return false end
+    local hdr = f:read(180)
+    f:close()
+    if not hdr or #hdr < 180 then return false end
+    -- Offsets match vf_dlssnr.c: SHM_MAGIC=0, SHM_VERSION=4, SHM_HELPER_STATE=176
+    local magic  = read_u32le(hdr, 1)
+    local ver    = read_u32le(hdr, 5)
+    local hstate = read_u32le(hdr, 177)
+    return magic == SHM_MAGIC and ver == SHM_VERSION and hstate == SHM_HELPER_RUNNING
+end
+
+local function stop_poll()
+    if poll_timer then
+        poll_timer:kill()
+        poll_timer = nil
+    end
+end
+
+local reconcile
+
+local function apply_passes_and_sync()
+    local applied = want_passes
+    send_dlssnr("passes", applied, function()
+        sync_all_settings()
+        in_flight = false
+        if not want_on or want_passes ~= applied then
+            reconcile()
+            return
+        end
+        osd(string.format("DLSS 5 NR: ON (%d pass%s)", applied, applied > 1 and "es" or ""))
+        refresh_if_paused()
+    end)
+end
+
+local function finish_enable()
+    if not want_on then
+        in_flight = false
+        reconcile()
+        return
+    end
+    if not find_dlssnr() then
+        in_flight = false
+        want_on = false
+        nr_on = false
+        unmark_active()
+        osd("DLSS 5 NR: filter not in this chain (use mpv-ai)", 3)
+        return
+    end
+    mark_active()
+    nr_on = true
+    apply_passes_and_sync()
+end
+
+reconcile = function()
+    if in_flight then return end
+
+    if want_on then
+        if nr_on and helper_shm_ready() then
+            in_flight = true
+            apply_passes_and_sync()
+            return
+        end
+
+        if helper_shm_ready() then
+            in_flight = true
+            finish_enable()
+            return
+        end
+
+        in_flight = true
+        helper_started = true
+        osd("DLSS 5 NR: starting helper...", 0)
         helper("start", { capture = true }, function(ok, out)
             if not ok then
-                busy = false
-                osd("DLSS 5 NR: helper failed to start", 3)
-                msg.error(out)
+                in_flight = false
+                helper_started = false
+                if want_on then
+                    want_on = false
+                    nr_on = false
+                    unmark_active()
+                    osd("DLSS 5 NR: helper failed to start", 3)
+                    msg.error(out)
+                else
+                    reconcile()
+                end
                 return
             end
-            send_dlssnr("passes", current_passes, function()
-                sync_all_settings()
-                busy = false
-                osd(string.format("DLSS 5 NR: ON (%d pass%s)", current_passes, current_passes > 1 and "es" or ""))
-                refresh_if_paused()
+            local parsed_shm = (out or ""):match("shm:%s*([^\r\n]+)")
+            if parsed_shm and parsed_shm ~= "" then
+                cached_shm_path = parsed_shm:gsub("%s+$", "")
+            end
+            if not want_on then
+                in_flight = false
+                reconcile()
+                return
+            end
+            if helper_shm_ready() then
+                finish_enable()
+                return
+            end
+            local deadline = mp.get_time() + HELPER_WAIT_MAX
+            stop_poll()
+            poll_timer = mp.add_periodic_timer(HELPER_POLL_SEC, function()
+                if not want_on then
+                    stop_poll()
+                    in_flight = false
+                    reconcile()
+                    return
+                end
+                if helper_shm_ready() then
+                    stop_poll()
+                    finish_enable()
+                    return
+                end
+                if mp.get_time() >= deadline then
+                    stop_poll()
+                    in_flight = false
+                    want_on = false
+                    nr_on = false
+                    unmark_active()
+                    osd("DLSS 5 NR: helper timed out starting", 3)
+                    msg.error("dlssnr-helper did not reach HELPER_RUNNING within " .. tostring(HELPER_WAIT_MAX) .. "s")
+                end
             end)
         end)
         return
     end
 
-    if not find_dlssnr() then
-        osd("DLSS 5 NR: filter not in this chain (use mpv-ai)", 3)
-        return
-    end
-
-    busy = true
-    osd("DLSS 5 NR: starting helper...", 0)
-    helper("start", { capture = true }, function(ok, out)
-        if not ok then
-            busy = false
-            osd("DLSS 5 NR: helper failed to start", 3)
-            msg.error(out)
-            return
-        end
-        mark_active()
-        nr_on = true
-        send_dlssnr("passes", current_passes, function()
-            sync_all_settings()
-            busy = false
-            osd(string.format("DLSS 5 NR: ON (%d pass%s)", current_passes, current_passes > 1 and "es" or ""))
-            refresh_if_paused()
-        end)
-    end)
-end
-
-local function disable(force_stop)
-    if busy then return end
-    local was_on = nr_on
+    -- Target state is OFF.
+    local was_active = nr_on or helper_started
+    local force  = want_force_stop
+    want_force_stop = false
     nr_on = false
-    busy = true
-
     unmark_active()
     if find_dlssnr() then
         send_dlssnr("passes", 0)
     end
 
     local others = other_users()
-    if (was_on or force_stop) and others == 0 then
-        osd(force_stop and "DLSS 5 NR: OFF (stopping helper)" or "DLSS 5 NR: OFF")
+    if (was_active or force) and others == 0 then
+        in_flight = true
+        osd(force and "DLSS 5 NR: OFF (stopping helper)" or "DLSS 5 NR: OFF")
         refresh_if_paused()
         helper("stop", {}, function()
-            busy = false
+            in_flight = false
+            helper_started = false
+            if want_on or want_force_stop then
+                reconcile()
+            end
         end)
     else
-        busy = false
+        helper_started = false
         if others > 0 then
             osd("DLSS 5 NR: OFF (helper kept for another player)")
         else
@@ -254,8 +388,34 @@ local function disable(force_stop)
     end
 end
 
+local function enable(passes_target)
+    local p = passes_target or current_passes
+    if p <= 0 then p = 1 end
+    current_passes = p
+
+    if not find_dlssnr() then
+        want_on = false
+        osd("DLSS 5 NR: filter not in this chain (use mpv-ai)", 3)
+        return
+    end
+
+    want_on = true
+    want_passes = p
+    want_force_stop = false
+    reconcile()
+end
+
+local function disable(force_stop)
+    want_on = false
+    want_passes = 0
+    if force_stop then
+        want_force_stop = true
+    end
+    reconcile()
+end
+
 local function toggle()
-    if nr_on then
+    if nr_on or want_on then
         disable()
     else
         enable(current_passes)
@@ -263,7 +423,7 @@ local function toggle()
 end
 
 local function cycle_passes()
-    if not nr_on then
+    if not (nr_on or want_on) then
         enable(1)
     elseif current_passes == 1 then
         enable(2)
@@ -393,16 +553,30 @@ local function toggle_vfg()
         -- fps=off alone does not stop the engine while out-fps > 0, so the OSD
         -- said "OFF" while VFG kept generating. Clear the target as well.
         mp.command_native_async({ "vf-command", "vfg", "out-fps", "0" })
+        mp.command_native_async({ "vf-command", "vfg", "fps", state.vfg }, function()
+            -- Tell beam-sim not to re-enable VFG via background retarget events.
+            mp.commandv("script-message", "beam", "vfg-off")
+        end)
     else
         state.vfg = "auto"
+        mp.command_native_async({ "vf-command", "vfg", "fps", state.vfg }, function()
+            -- If CRT beam sim is active, let it re-apply float timestep out-fps.
+            mp.commandv("script-message", "beam", "retarget")
+        end)
     end
-    mp.command_native_async({ "vf-command", "vfg", "fps", state.vfg })
     osd(string.format("DLSS Frame Gen (VFG): %s", state.vfg:upper()))
     refresh_if_paused()
 end
 
 local function show_status()
-    local nr_status = nr_on and string.format("ON (%d pass%s)", current_passes, current_passes > 1 and "es" or "") or "OFF"
+    local status_str
+    if in_flight and want_on and not nr_on then
+        status_str = string.format("STARTING (%d pass%s)", want_passes, want_passes > 1 and "es" or "")
+    elseif nr_on then
+        status_str = string.format("ON (%d pass%s)", current_passes, current_passes > 1 and "es" or "")
+    else
+        status_str = "OFF"
+    end
     local scale_str = state.work_scale == 1.0 and "100% (Native)" or string.format("%d%% (Boost)", math.floor(state.work_scale * 100 + 0.5))
     local skin_str  = state.skin < 0 and "Off" or string.format("%.1f", state.skin)
 
@@ -414,7 +588,7 @@ local function show_status()
         "• Local Tone: %.2f | Structure: %.2f\n" ..
         "• Skin Protection: %s | AutoMask: %s\n" ..
         "• Frame Gen (VFG): %s",
-        nr_status, state.profile:upper(), scale_str,
+        status_str, state.profile:upper(), scale_str,
         state.intensity, state.sharpness,
         state.localtone, state.localstructure,
         skin_str, state.automask == 1 and "ON" or "OFF",
@@ -425,13 +599,13 @@ end
 
 -- Re-apply on profile/file changes
 mp.observe_property("vf", "native", function(_, vf)
-    if not nr_on or busy or (mp.get_time() - last_cmd) < 2 then return end
+    if not nr_on or in_flight or (mp.get_time() - last_cmd) < 2 then return end
     for _, f in ipairs(vf or {}) do
         if f.label == "dlssnr" then
             local passes = tonumber(f.params and f.params.passes)
             if passes ~= current_passes then
                 mp.add_timeout(0, function()
-                    if nr_on and not busy then
+                    if nr_on and not in_flight then
                         send_dlssnr("passes", current_passes)
                         sync_all_settings()
                     end
@@ -445,7 +619,7 @@ end)
 mp.register_event("file-loaded", function()
     if nr_on then
         mp.add_timeout(0.3, function()
-            if nr_on and not busy and find_dlssnr() then
+            if nr_on and not in_flight and find_dlssnr() then
                 send_dlssnr("passes", current_passes)
                 sync_all_settings()
             end
@@ -454,10 +628,11 @@ mp.register_event("file-loaded", function()
 end)
 
 mp.register_event("shutdown", function()
-    if not nr_on and not busy then return end
+    stop_poll()
+    if not nr_on and not in_flight then return end
     unmark_active()
     if other_users() > 0 then return end
-    if busy then
+    if in_flight then
         mp.command_native({
             name          = "subprocess",
             args          = {
@@ -561,3 +736,23 @@ mp.register_script_message("refresh", refresh_if_paused)
 -- Default direct hotkeys
 mp.add_key_binding("Ctrl+Alt+n", "dlssnr-toggle-default", toggle)
 mp.add_key_binding("Ctrl+Alt+Shift+n", "dlssnr-off-default", function() disable(true) end)
+
+-- Exposed for tests/nr-toggle.lua; mpv ignores the return value.
+return {
+    state = state,
+    helper_shm_ready = helper_shm_ready,
+    enable = enable,
+    disable = disable,
+    toggle = toggle,
+    cycle_passes = cycle_passes,
+    toggle_vfg = toggle_vfg,
+    status = function()
+        return {
+            nr_on = nr_on,
+            want_on = want_on,
+            current_passes = current_passes,
+            want_passes = want_passes,
+            in_flight = in_flight,
+        }
+    end,
+}

@@ -92,6 +92,7 @@ jobs:
           luac5.1 -p scripts/beam-sim.lua
           lua5.1 tests/beam-sim.lua
           luac5.1 -p scripts/nr-toggle.lua
+          lua5.1 tests/nr-toggle.lua
 
       - name: Beam shader headers are well formed
         run: |
@@ -112,7 +113,7 @@ jobs:
           fi
           for name in subframes gain_vs_blur gamma scan_direction \
                       raster_mod anti_retention slew transfer peak_nits \
-                      beam_headroom chroma_balance; do
+                      beam_headroom chroma_balance strength; do
             grep -q "^//!PARAM $name$" "$shader" \
               || { echo "::error::missing PARAM $name"; exit 1; }
           done
