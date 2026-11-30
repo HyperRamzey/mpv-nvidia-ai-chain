@@ -124,6 +124,18 @@ local function now()
     return (type(mp.get_time) == "function") and mp.get_time() or 0.0
 end
 
+-- mp.get_property_number() returns (default, error_string) when the property is
+-- momentarily unavailable (VO teardown, chain rebuild). Passing that call
+-- straight to tonumber() hands the error string to tonumber's base argument:
+--   bad argument #2 to 'tonumber' (number expected, got string)
+-- Keep only the first return and validate the type instead.
+local function prop_number(name, default)
+    local v = mp.get_property_number(name, default)
+    if type(v) == "number" then return v end
+    v = tonumber(v)
+    return (type(v) == "number") and v or default
+end
+
 -- Beam intensity relative to the tone-mapped peak. Light conservation requires
 -- intensity * emission_time == p * subframes, so a brighter beam means a shorter
 -- flash for the same average nits. SDR cannot go above its own white, so
@@ -585,8 +597,8 @@ local function autotune_tick()
     if not state.on or not state.autotune then return end
     if mp.get_property_bool("pause", false) then return end
     if vfg_user_off or not vfg_entry() then return end
-    local display = tonumber(mp.get_property_number("estimated-display-fps", 0)) or 0
-    local vf = tonumber(mp.get_property_number("estimated-vf-fps", 0)) or 0
+    local display = prop_number("estimated-display-fps", 0)
+    local vf = prop_number("estimated-vf-fps", 0)
     local k = state.subframes
     if display < 20 or vf <= 0 or type(k) ~= "number" or k <= 0 then return end
 

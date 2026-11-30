@@ -45,14 +45,18 @@ local function new_player(initial)
     for k, v in pairs(initial or {}) do player.props[k] = v end
 
     local mp = {}
+    -- mpv's C bindings return (default, error_string) when the property is
+    -- momentarily unavailable, and the error string is a second Lua return
+    -- value. Mirror that here so a caller forwarding all returns to another
+    -- function fails in the test exactly as it does in mpv.
     function mp.get_property(name, default)
         local v = player.props[name]
-        if v == nil then return default end
+        if v == nil then return default, "property unavailable" end
         return v
     end
     function mp.get_property_number(name, default)
         local v = tonumber(player.props[name])
-        if v == nil then return default end
+        if v == nil then return default, "property unavailable" end
         return v
     end
     function mp.get_property_native(name, default)
@@ -97,7 +101,7 @@ local function new_player(initial)
     end
     function mp.get_property_bool(name, default)
         local v = player.props[name]
-        if v == nil then return default end
+        if v == nil then return default, "property unavailable" end
         if type(v) == "boolean" then return v end
         return v == "yes" or v == "true" or v == 1
     end
@@ -912,6 +916,32 @@ do
     player.now = player.now + 1; api.autotune_tick()
     equal(player.count("vf-command", "vfg", "out-fps"), paused_before,
         "autotune: paused state is ignored")
+end
+
+do
+    -- Activation/deactivation tears the VO down and makes the rate properties
+    -- unavailable for a tick. mp.get_property_number then returns
+    -- (default, error_string); the tick must treat that as "no measurement"
+    -- instead of passing the error string to tonumber's base argument.
+    local player = new_player(sdr(165, 24, {
+        ["vf"] = "@hwup:hwup,@vfg:vfg:fps=auto",
+        ["pause"] = false,
+    }))
+    local api = player.api
+    api.enable()
+    local before = player.count("vf-command", "vfg", "out-fps")
+    local ok, err = pcall(api.autotune_tick)
+    assert(ok, "autotune: missing rate properties must not raise: " .. tostring(err))
+    equal(player.count("vf-command", "vfg", "out-fps"), before,
+        "autotune: no retarget without measured rates")
+
+    -- One rate present, the other unavailable, must be handled the same way.
+    player.props["estimated-display-fps"] = 165
+    player.props["estimated-vf-fps"] = nil
+    ok, err = pcall(api.autotune_tick)
+    assert(ok, "autotune: one missing rate must not raise: " .. tostring(err))
+    equal(player.count("vf-command", "vfg", "out-fps"), before,
+        "autotune: no retarget with only one measured rate")
 end
 
 do
