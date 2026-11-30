@@ -232,6 +232,36 @@ filter option `out-fps`, runtime `vf-command vfg out-fps <fps>`). Measured on a
 (144 fps in that chain) and puts `interpolation`/`video-sync`/`tscale`,
 `hdr-compute-peak`, `blend-subtitles` and `vo` back.
 
+### Cadence autotune and delayed-present muting
+
+The sweep is display-locked, but the generator can change rate without a
+property update (MFG multiplier change, filter reset, shot-change fallback,
+thermal cap). A 1 Hz tick compares measured `estimated-display-fps` and
+`estimated-vf-fps` with `display/subframes` and re-issues
+`vf-command vfg out-fps` when the error exceeds 1% on two consecutive ticks.
+The retarget uses the measured panel rate, not the nominal mode, so the lock is
+on the cadence the panel actually runs. A 3 s cooldown and a five-attempt budget
+stop estimator noise from causing command churn; a successful lock resets both.
+If measured and nominal `display-fps` disagree by more than 2% for three ticks
+(stale mode after a switch, or an unreported VRR rate), auto k is re-derived
+from the measured rate and strength follows the new sweep.
+
+A present the renderer missed cannot be redrawn: the panel repeats the previous
+beam-modulated frame for one or more refreshes. On a new
+`vo-delayed-frame-count` or `frame-drop-count`, the script fades `strength` to
+zero over 100 ms, holds while drops continue for 1 s, and restores it over
+400 ms. The base strength is not rewritten, so a manual `beam strength` returns
+unchanged. `beam autotune off` disables both the cadence retries and the drop
+muting.
+
+Measured at 2560x1440, NR `work_scale` 0.75, beam on, 20 s: three delayed
+presents, zero dropped frames. A forced 25 ms process stall produced a 30 ms gap
+in OUTPUT hook dispatches (five refreshes) while `vo-delayed-frame-count`
+advanced by only 1-2, so the duck uses the counter as a trigger, not as a phase
+clock. The first held frame always shows the depth that was already on screen;
+muting starts with the next rendered frame, which is why this is the closest
+achievable approximation to zero flicker without hardware scanout control.
+
 ## Keybinds (60% layout, same convention as the DLSS 5 set)
 
 | Key | Action |
@@ -254,7 +284,8 @@ re-derived and VFG is retargeted to `display/k`; `beam sweep 144` on 165 Hz give
 the fractional `k = 1.1458` above) and `beam k 3` (pin k directly, fractional
 values like `beam k 1.147` included, which also retargets VFG). Both print the
 resulting sweep, VFG rate and pacing verdict in the OSD, so it is obvious when a
-refresh cannot be divided evenly.
+refresh cannot be divided evenly. `beam autotune on|off` (default on) controls
+the measured-cadence loop and delayed-present muting described above.
 
 To load it without a keybind, add `script=~~/scripts/beam-sim.lua` to `mpv.conf` (or place it in `~/.config/mpv/scripts/` to auto-load); to have it on
 by default, `script-opts` are not needed — call `script-message beam on` from a
@@ -331,7 +362,10 @@ backend-agnostic and was verified on both.
 ## Limits worth repeating
 
 - The sweep is driven by the renderer, not by the panel's scanout. Compositor
-  effects, a non-fullscreen window, or a dropped present break the phase.
+  effects, a non-fullscreen window, or a dropped present break the phase. The
+  autotune repairs generator-rate drift and mutes modulation after a delayed
+  present, but it cannot redraw a frame the GPU missed; under sustained
+  overload the modulation stays muted until the drops stop.
 - Brightness is conserved, so persistence and brightness are no longer a trade.
   What *is* still constrained: a pixel at the display peak cannot be brief. For
   sharper highlights, raise `beam_headroom` (flash above the tone-map peak) or

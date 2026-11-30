@@ -71,6 +71,13 @@ local state = {
     sweep_hz       = 72,
     transfer       = "sdr",
     peak_nits      = 700,
+    autotune       = true,
+    duck           = 0.0,
+    duck_until     = 0.0,
+    sync_bad       = 0,
+    sync_attempts  = 0,
+    sync_last      = nil,
+    display_bad    = 0,
 }
 
 -- Saved player state, restored on disable.
@@ -82,10 +89,39 @@ local last_vfg_out_fps = nil
 -- preventing background retarget events from silently re-enabling VFG.
 local vfg_user_off = false
 
+-- Closed-loop cadence feedback. VFG/MFG can change its output rate or reset
+-- itself (shot-change fallback, chain rebuild, thermal cap) without telling
+-- the beam script; the sweep itself stays display-locked, but the one-sweep-
+-- per-generated-frame alignment drifts. The autotune tick compares the measured
+-- display and filter rates against display/subframes and re-issues the retarget
+-- when they disagree, with a cooldown so a slow estimator cannot cause churn.
+local SYNC_ERR_FRACTION = 0.01
+local SYNC_BAD_TICKS    = 2
+local SYNC_RETRY_SEC    = 3.0
+local SYNC_RETRY_MAX    = 5
+-- A delayed present cannot be redrawn: the panel repeats the previous
+-- beam-modulated frame for one or more refreshes. The next best thing is to
+-- stop modulating for the length of the hiccup, so a burst of delayed presents
+-- does not keep presenting full-depth beam bands while the cadence recovers.
+local DUCK_HOLD_SEC      = 1.0
+local DUCK_FADE_DOWN_SEC = 0.10
+local DUCK_FADE_UP_SEC   = 0.40
+local DUCK_TICK_SEC      = 0.05
+
 local function clamp(v, lo, hi)
     if v < lo then return lo end
     if v > hi then return hi end
     return v
+end
+
+-- `strength` is the user's (or auto's) base depth; the delayed-present duck is
+-- a transient multiplier on top of it, so ducking never rewrites the base.
+local function effective_strength(st)
+    return (st.strength or 1.0) * (1.0 - clamp(st.duck or 0.0, 0.0, 1.0))
+end
+
+local function now()
+    return (type(mp.get_time) == "function") and mp.get_time() or 0.0
 end
 
 -- Beam intensity relative to the tone-mapped peak. Light conservation requires
@@ -253,7 +289,7 @@ local function merge_opts(existing, st)
         peak_nits      = fmt(st.peak_nits or 700, 1),
         beam_headroom  = fmt(st.beam_headroom or 1.0, 2),
         chroma_balance = tostring(math.floor((st.chroma_balance or 1) + 0.5)),
-        strength       = fmt(st.strength or 1.0, 3),
+        strength       = fmt(effective_strength(st), 3),
     }
     local out = {}
     local prefix = SHADER_NAME .. "/"
@@ -415,6 +451,49 @@ local function apply_opts()
     end
 end
 
+-- Delayed-present ducking: fade the modulation out when mpv reports a present
+-- that missed its vsync, hold through the burst, then fade back. `state.duck`
+-- is applied by merge_opts(), so the user's base strength is never rewritten.
+local duck_timer = nil
+local last_drop = {}
+
+local function duck_tick()
+    if not state.on then
+        if duck_timer then duck_timer:kill(); duck_timer = nil end
+        state.duck = 0.0
+        return
+    end
+    local target = (now() < (state.duck_until or 0.0)) and 1.0 or 0.0
+    local old = state.duck or 0.0
+    local duration = (target > old) and DUCK_FADE_DOWN_SEC or DUCK_FADE_UP_SEC
+    local step = DUCK_TICK_SEC / math.max(duration, DUCK_TICK_SEC)
+    if state.duck < target then
+        state.duck = math.min(target, state.duck + step)
+    elseif state.duck > target then
+        state.duck = math.max(target, state.duck - step)
+    end
+    if state.duck ~= old then apply_opts() end
+    if target == 0.0 and state.duck == 0.0 and duck_timer then
+        duck_timer:kill()
+        duck_timer = nil
+    end
+end
+
+local function ensure_duck_timer()
+    if duck_timer or not state.on then return end
+    duck_timer = mp.add_periodic_timer(DUCK_TICK_SEC, duck_tick)
+end
+
+local function on_drop_counter(name, value)
+    if not state.on or not state.autotune then return end
+    if type(value) ~= "number" then return end
+    local previous = last_drop[name]
+    last_drop[name] = value
+    if previous == nil or value <= previous then return end
+    state.duck_until = math.max(state.duck_until or 0.0, now() + DUCK_HOLD_SEC)
+    ensure_duck_timer()
+end
+
 -- Pick subframes, gain and gamma from the current display and source.
 local function recompute()
     local refresh, fps = refresh_hz(), render_fps()
@@ -485,8 +564,8 @@ end
 -- Push the current k everywhere it must agree: the shader's subframes, VFG's
 -- output rate (display/k, float), and therefore the sweep rate (display/k) and
 -- the pacing. Called after every change of k, of the refresh, or of the chain.
-local function apply_targets()
-    local refresh = refresh_hz()
+local function apply_targets(refresh_override)
+    local refresh = refresh_override or refresh_hz()
     local k = state.subframes
     local retargeted = false
     if state.on then
@@ -495,6 +574,68 @@ local function apply_targets()
     end
     return refresh, retargeted
 end
+
+-- 1 Hz cadence feedback. The beam sweep is display-locked, but the generator is
+-- asked for exactly measured_refresh/k so each generated frame owns one sweep.
+-- VFG can reset or change multiplier without a property update, so the measured
+-- filter rate is the only trustworthy signal. Two bad ticks arm a retarget;
+-- a 3 s cooldown and a 5-attempt budget keep a slow estimator from causing
+-- command churn. A successful lock resets the budget.
+local function autotune_tick()
+    if not state.on or not state.autotune then return end
+    if mp.get_property_bool("pause", false) then return end
+    if vfg_user_off or not vfg_entry() then return end
+    local display = tonumber(mp.get_property_number("estimated-display-fps", 0)) or 0
+    local vf = tonumber(mp.get_property_number("estimated-vf-fps", 0)) or 0
+    local k = state.subframes
+    if display < 20 or vf <= 0 or type(k) ~= "number" or k <= 0 then return end
+
+    -- k follows the measured panel rate when the nominal mode is wrong by more
+    -- than 2% for three consecutive ticks (a stale display-fps after a mode
+    -- switch, or a VRR mode the compositor does not report exactly). Noise is
+    -- far below that threshold, so k does not flap in steady playback.
+    local nominal = refresh_hz()
+    if nominal and math.abs(display - nominal) / nominal > 0.02 then
+        state.display_bad = (state.display_bad or 0) + 1
+    else
+        state.display_bad = 0
+    end
+    if state.display_bad >= 3 and state.subframes_auto then
+        local k2 = subframes_for(display, state.sweep_hz)
+        if math.abs(k2 - state.subframes) >= 0.05 then
+            state.subframes = k2
+            if state.strength_auto then
+                state.strength = strength_for(display, display / k2)
+            end
+            state.display_bad = 0
+            last_vfg_out_fps = nil
+            apply_targets(display)
+            return
+        end
+    end
+
+    local expected = display / k
+    local err = math.abs(expected - vf) / expected
+    if err <= SYNC_ERR_FRACTION then
+        state.sync_bad = 0
+        state.sync_attempts = 0
+        state.sync_last = nil
+        return
+    end
+    state.sync_bad = (state.sync_bad or 0) + 1
+    if state.sync_bad < SYNC_BAD_TICKS then return end
+    local t = now()
+    if state.sync_last and (t - state.sync_last) < SYNC_RETRY_SEC then return end
+    if (state.sync_attempts or 0) >= SYNC_RETRY_MAX then return end
+    state.sync_attempts = (state.sync_attempts or 0) + 1
+    state.sync_last = t
+    -- Ask MFG for measured_refresh/k, not nominal/k: the panel's actual rate is
+    -- what the sweep has to divide.
+    last_vfg_out_fps = nil
+    retarget_vfg(display, k)
+end
+
+mp.add_periodic_timer(1.0, autotune_tick)
 
 local function ensure_subframes_rendered()
     -- The beam advances once per *rendered* frame, so mpv must draw every
@@ -571,6 +712,18 @@ local function enable()
     if state.on then return end
     state.on = true
     last_vfg_out_fps = nil
+    state.duck = 0.0
+    state.duck_until = 0.0
+    state.sync_bad = 0
+    state.sync_attempts = 0
+    state.sync_last = nil
+    state.display_bad = 0
+    -- Seed the drop counters so counts that accrued before enable (file open,
+    -- seek, the other filter passes) do not look like new delayed presents.
+    last_drop = {
+        ["vo-delayed-frame-count"] = mp.get_property_number("vo-delayed-frame-count", 0) or 0,
+        ["frame-drop-count"] = mp.get_property_number("frame-drop-count", 0) or 0,
+    }
 
     saved["glsl-shader-opts"] = mp.get_property("glsl-shader-opts", "")
     -- The configured VFG rate has to come back when the beam goes off: after
@@ -611,6 +764,14 @@ end
 local function disable()
     if not state.on then return end
     state.on = false
+    if duck_timer then duck_timer:kill(); duck_timer = nil end
+    state.duck = 0.0
+    state.duck_until = 0.0
+    last_drop = {}
+    state.sync_bad = 0
+    state.sync_attempts = 0
+    state.sync_last = nil
+    state.display_bad = 0
     local loaded = present_shader_path() or active_shader_path
     if loaded then
         mp.commandv("change-list", "glsl-shaders", "remove", loaded)
@@ -735,6 +896,10 @@ end
 -- filter chain and can drop our shader from glsl-shaders, so re-append there.
 local function on_video_change()
     if not state.on then return end
+    state.sync_bad = 0
+    state.sync_attempts = 0
+    state.sync_last = nil
+    state.display_bad = 0
     active_shader_path = active_shader_path or present_shader_path() or resolve_shader_path()
     if not shader_present() then
         mp.commandv("change-list", "glsl-shaders", "append", active_shader_path)
@@ -780,6 +945,12 @@ mp.observe_property("hdr-compute-peak", "string", on_guarded_property)
 mp.observe_property("video-sync", "string", on_guarded_property)
 mp.observe_property("interpolation", "string", on_guarded_property)
 mp.observe_property("tscale", "string", on_guarded_property)
+mp.observe_property("vo-delayed-frame-count", "number", function(_, value)
+    on_drop_counter("vo-delayed-frame-count", value)
+end)
+mp.observe_property("frame-drop-count", "number", function(_, value)
+    on_drop_counter("frame-drop-count", value)
+end)
 mp.register_event("file-loaded", on_file_loaded)
 mp.register_event("video-reconfig", on_video_reconfig)
 
@@ -906,10 +1077,26 @@ mp.register_script_message("beam", function(cmd, arg1)
         else
             osd("beam slew: need a value, e.g. script-message beam slew 0.02", 3)
         end
+    elseif cmd == "autotune" then
+        if arg1 == "off" or arg1 == "0" then
+            state.autotune = false
+            if duck_timer then duck_timer:kill(); duck_timer = nil end
+            state.duck = 0.0
+            state.duck_until = 0.0
+            state.sync_bad = 0
+            state.sync_attempts = 0
+            state.sync_last = nil
+            state.display_bad = 0
+            if state.on then apply_opts() end
+            osd("Beam autotune: off (drop muting disabled)", 2.5)
+        else
+            state.autotune = true
+            osd("Beam autotune: on", 2.5)
+        end
     elseif cmd == "status" or cmd == "info" then
         show_status()
     else
-        osd("beam: toggle, on, off, k <n>, sweep <hz>, subframes <n>, gain <f>, strength <f>, direction <name>, raster <f>, slew <f>, status", 4)
+        osd("beam: toggle, on, off, k <n>, sweep <hz>, subframes <n>, gain <f>, strength <f>, direction <name>, raster <f>, slew <f>, autotune [on|off], status", 4)
     end
 end)
 
@@ -934,4 +1121,8 @@ return {
     toggle = toggle,
     recompute = recompute,
     on_video_change = on_video_change,
+    autotune_tick = autotune_tick,
+    on_drop_counter = on_drop_counter,
+    duck_tick = duck_tick,
+    effective_strength = effective_strength,
 }

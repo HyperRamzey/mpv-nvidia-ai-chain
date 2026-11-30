@@ -39,6 +39,7 @@ local function new_player(initial)
         events = {},
         bindings = {},
         messages = {},
+        timers = {},
         osd = nil,
     }
     for k, v in pairs(initial or {}) do player.props[k] = v end
@@ -93,6 +94,23 @@ local function new_player(initial)
         -- unused declaration.
         local callback = select(2, ...)
         player.observed[name] = callback
+    end
+    function mp.get_property_bool(name, default)
+        local v = player.props[name]
+        if v == nil then return default end
+        if type(v) == "boolean" then return v end
+        return v == "yes" or v == "true" or v == 1
+    end
+    player.now = 0.0
+    function mp.get_time() return player.now end
+    function mp.add_periodic_timer(sec, callback)
+        local timer = {
+            sec = sec,
+            killed = false,
+            kill = function(self) self.killed = true end,
+        }
+        player.timers[#player.timers + 1] = { timer = timer, callback = callback }
+        return timer
     end
     function mp.register_event(name, callback)
         player.events[name] = callback
@@ -842,6 +860,152 @@ do
         equal(player.props["glsl-shaders"], "~~/CfL_Prediction.glsl",
             mode .. ": prior shader preserved after disable")
     end
+end
+
+do
+    -- A dynamic MFG/VFG change (or a filter reset) that leaves the measured
+    -- output rate away from display/k must be corrected after two bad ticks,
+    -- with a cooldown and a bounded retry budget; locking again resets it.
+    local player = new_player(sdr(165, 24, {
+        ["vf"] = "@hwup:hwup,@vfg:vfg:fps=auto",
+        ["estimated-display-fps"] = 165,
+        ["estimated-vf-fps"] = 82.5,
+        ["vo-delayed-frame-count"] = 0,
+        ["frame-drop-count"] = 0,
+        ["pause"] = false,
+    }))
+    local api = player.api
+    api.enable()
+    local before = player.count("vf-command", "vfg", "out-fps")
+    equal(before, 1, "autotune: enable requests display/k once")
+
+    player.props["estimated-vf-fps"] = 95.9
+    player.now = player.now + 1
+    api.autotune_tick()
+    equal(player.count("vf-command", "vfg", "out-fps"), before,
+        "autotune: one bad tick does not retarget")
+    player.now = player.now + 1
+    api.autotune_tick()
+    equal(player.count("vf-command", "vfg", "out-fps"), before + 1,
+        "autotune: second bad tick retargets")
+    near(last_out_fps(player), 82.5, "autotune: retargets to measured display/k", 1e-6)
+
+    -- Keep it bad: 20 further ticks may issue at most the remaining 4 attempts.
+    for _ = 1, 20 do
+        player.now = player.now + 1
+        api.autotune_tick()
+    end
+    local total = player.count("vf-command", "vfg", "out-fps") - before
+    assert(total >= 2 and total <= 5,
+        string.format("autotune: retry budget, expected 2..5 commands, got %d", total))
+
+    player.props["estimated-vf-fps"] = 82.5
+    api.autotune_tick()
+    equal(api.state.sync_attempts, 0, "autotune: lock resets the retry budget")
+    equal(api.state.sync_bad, 0, "autotune: lock clears the bad-tick count")
+
+    -- Paused playback must not produce retarget traffic.
+    player.props["pause"] = true
+    player.props["estimated-vf-fps"] = 95.9
+    local paused_before = player.count("vf-command", "vfg", "out-fps")
+    player.now = player.now + 1; api.autotune_tick()
+    player.now = player.now + 1; api.autotune_tick()
+    equal(player.count("vf-command", "vfg", "out-fps"), paused_before,
+        "autotune: paused state is ignored")
+end
+
+do
+    -- When nominal display-fps is stale, k follows the measured panel rate
+    -- after three sustained ticks, and strength is recomputed for the new sweep.
+    local player = new_player(sdr(165, 24, {
+        ["vf"] = "@hwup:hwup,@vfg:vfg:fps=auto",
+        ["estimated-display-fps"] = 240,
+        ["estimated-vf-fps"] = 96,
+        ["pause"] = false,
+    }))
+    local api = player.api
+    api.enable()
+    near(api.state.subframes, 2, "k-adapt: starts from nominal 165 Hz k=2", 1e-9)
+    for i = 1, 3 do
+        player.now = player.now + 1
+        api.autotune_tick()
+        if i < 3 then
+            near(api.state.subframes, 2, "k-adapt: needs three sustained ticks", 1e-9)
+        end
+    end
+    near(api.state.subframes, 3, "k-adapt: measured 240 Hz selects k=3", 1e-9)
+    near(api.state.strength, 1 / 3, "k-adapt: strength follows the 80 Hz sweep", 1e-9)
+    near(last_out_fps(player), 80, "k-adapt: VFG retargeted to measured/k", 1e-6)
+end
+
+do
+    -- A new delayed-present count fades modulation to zero, holds through the
+    -- hiccup, and restores the base depth without rewriting it.
+    local player = new_player(sdr(165, 24, {
+        ["vf"] = "@hwup:hwup,@vfg:vfg:fps=auto",
+        ["estimated-display-fps"] = 165,
+        ["estimated-vf-fps"] = 82.5,
+        ["vo-delayed-frame-count"] = 4,
+        ["frame-drop-count"] = 0,
+        ["pause"] = false,
+    }))
+    local api = player.api
+    api.enable()
+    near(api.state.strength, 0.5, "duck: base strength is half depth", 1e-9)
+    contains(opts_of(player), "crt-beam-sim/strength=0.500", "duck: base strength pushed")
+
+    player.observed["vo-delayed-frame-count"]("vo-delayed-frame-count", 4)
+    equal(api.state.duck, 0, "duck: unchanged counter does nothing")
+    player.observed["vo-delayed-frame-count"]("vo-delayed-frame-count", 5)
+    assert(api.state.duck_until > player.now, "duck: new delayed present arms the hold")
+
+    for _ = 1, 3 do
+        player.now = player.now + 0.05
+        api.duck_tick()
+    end
+    near(api.state.duck, 1.0, "duck: fades to full mute", 1e-9)
+    contains(opts_of(player), "crt-beam-sim/strength=0.000", "duck: modulation muted")
+    near(api.state.strength, 0.5, "duck: base strength not rewritten", 1e-9)
+
+    -- Repeated drops extend the hold instead of restarting the fade from zero.
+    player.now = player.now + 0.5
+    player.observed["vo-delayed-frame-count"]("vo-delayed-frame-count", 6)
+    player.now = player.now + 0.8
+    api.duck_tick()
+    near(api.state.duck, 1.0, "duck: repeated drop extends the hold", 1e-9)
+
+    -- Past the hold + fade-up window the beam returns to the base depth.
+    player.now = player.now + 1.1
+    for _ = 1, 12 do
+        player.now = player.now + 0.05
+        api.duck_tick()
+    end
+    near(api.state.duck, 0.0, "duck: restores after a clean window", 1e-9)
+    contains(opts_of(player), "crt-beam-sim/strength=0.500", "duck: base depth restored")
+end
+
+do
+    -- The autotune kill switch disables both cadence retries and drop muting.
+    local player = new_player(sdr(165, 24, {
+        ["vf"] = "@hwup:hwup,@vfg:vfg:fps=auto",
+        ["estimated-display-fps"] = 165,
+        ["estimated-vf-fps"] = 82.5,
+        ["vo-delayed-frame-count"] = 0,
+        ["frame-drop-count"] = 0,
+        ["pause"] = false,
+    }))
+    local api = player.api
+    api.enable()
+    player.messages["beam"]("autotune", "off")
+    equal(api.state.autotune, false, "autotune-off: flag cleared")
+    player.observed["vo-delayed-frame-count"]("vo-delayed-frame-count", 1)
+    equal(api.state.duck_until, 0, "autotune-off: drop muting disabled")
+    local before = player.count("vf-command", "vfg", "out-fps")
+    player.props["estimated-vf-fps"] = 95.9
+    player.now = player.now + 1; api.autotune_tick()
+    player.now = player.now + 1; api.autotune_tick()
+    equal(player.count("vf-command", "vfg", "out-fps"), before,
+        "autotune-off: no retarget traffic")
 end
 
 print("beam-sim tests passed")
