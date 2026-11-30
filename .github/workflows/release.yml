@@ -131,9 +131,13 @@ jobs:
         run: |
           set -euo pipefail
           bash -n packaging/deb/build-deb.sh
+          bash -n packaging/win/build-win.sh
           bash -n packaging/mpv-ai
+          shellcheck -S warning packaging/deb/build-deb.sh packaging/win/build-win.sh packaging/mpv-ai
           test -x packaging/deb/build-deb.sh
+          test -x packaging/win/build-win.sh
           test -x packaging/mpv-ai
+          test -f packaging/win/mpv-ai.cmd
           for f in ai.conf input.conf README.md LICENSE.md docs/CRT-BEAM.md \
                    scripts/vfg-sync.lua scripts/nr-toggle.lua \
                    scripts/beam-sim.lua shaders/crt-beam-sim.glsl; do
@@ -225,8 +229,10 @@ jobs:
           ## mpv-dovi-vfx-git ${ver}
 
           Built from $(printf '%s' "$GITHUB_SHA" | cut -c1-7) in CI: the Arch
-          package in \`archlinux:base-devel\` (CUDA 13.4) and the Debian package
-          natively on Ubuntu 24.04 (CUDA 12.0 headers, system libnvrtc 12).
+          package in \`archlinux:base-devel\` (CUDA 13.4), the Debian package
+          natively on Ubuntu 24.04 (CUDA 12.0 headers, system libnvrtc 12), and
+          the experimental Windows bundle in MSYS2 UCRT64 (CUDA 12.8
+          redistributables, static libplacebo/FFmpeg).
 
           | Component | Pin |
           | --- | --- |
@@ -276,6 +282,18 @@ jobs:
           Noise reduction is off by default (\`dlssnr:passes=0\` is a true
           passthrough); frame generation follows the display refresh through
           \`scripts/vfg-sync.lua\`.
+
+          ### Install - Windows portable bundle (experimental, untested)
+
+          Download \`mpv-dovi-vfx-git-*-win64.zip\`, extract it anywhere, and run
+          \`mpv-ai.cmd\`. The launcher forces \`--vo=gpu-next --gpu-api=vulkan\`
+          (mpv's CUDA interop is Vulkan-only) and loads
+          \`portable_config\ai.conf\`. The NVIDIA Maxine VFX SDK DLLs and the
+          DLSS NR helper are not bundled; the README's Windows section lists the
+          search paths (\`vsr-player\\\`, \`%LOCALAPPDATA%\\dlssnr\\\`,
+          \`NV_VIDEO_EFFECTS_PATH\`, \`DLSSNR_HELPER\`). This bundle is built by
+          \`packaging/win/build-win.sh\` in MSYS2 UCRT64 and has not been run on
+          a live Windows machine.
 
           ### CRT beam simulator
 
@@ -424,10 +442,53 @@ jobs:
           if-no-files-found: error
 
   # --------------------------------------------------------------------------
+  # build-win: experimental portable Windows x86_64 build in MSYS2 UCRT64
+  # using packaging/win/build-win.sh. Not tested on live Windows.
+  # --------------------------------------------------------------------------
+  build-win:
+    needs: validate
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            git curl unzip base-devel meson ninja pkgconf nasm
+            mingw-w64-ucrt-x86_64-toolchain
+            mingw-w64-ucrt-x86_64-vulkan-loader
+            mingw-w64-ucrt-x86_64-shaderc
+            mingw-w64-ucrt-x86_64-lcms2
+            mingw-w64-ucrt-x86_64-luajit
+            mingw-w64-ucrt-x86_64-libdovi
+            mingw-w64-ucrt-x86_64-dav1d
+            mingw-w64-ucrt-x86_64-libvpx
+            mingw-w64-ucrt-x86_64-libxml2
+            mingw-w64-ucrt-x86_64-libass
+            mingw-w64-ucrt-x86_64-zimg
+            mingw-w64-ucrt-x86_64-rubberband
+
+      - name: Build Windows portable zip
+        run: packaging/win/build-win.sh
+
+      - name: Upload Windows bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: win64-package
+          path: dist-win/
+          retention-days: 7
+          if-no-files-found: error
+
+  # --------------------------------------------------------------------------
   # release: publish. Tag pushes use the tag; manual runs get a dated tag.
   # --------------------------------------------------------------------------
   release:
-    needs: [validate, build, build-deb]
+    needs: [validate, build, build-deb, build-win]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4

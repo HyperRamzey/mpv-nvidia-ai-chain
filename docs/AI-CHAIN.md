@@ -24,7 +24,7 @@ traps.
 | NR helper | `~/.local/bin/dlssnr-helper` — **must be running** for `dlssnr` |
 | Old player backup | `~/ai-video/build/backup-mpv-dovi-git/` (binary + libmpv + headers) |
 | CRT beam simulator | `~/.config/mpv/scripts/beam-sim.lua` + `~/.config/mpv/shaders/crt-beam-sim.glsl`, `Ctrl+Alt+b` |
-| Patch (24 files, 10372 lines) | `~/ai-video/build/arch/vfx-filters.patch`, sha256 `53dba2c4…2ed0` |
+| Patch (24 files, 10881 lines) | `~/ai-video/build/arch/vfx-filters.patch`, sha256 `c6798141…97a8` |
 
 Pins: mpv `6a981983120a7008d206bfd754837749ab8ea128`, libplacebo
 `01097db3b288b49405903a0ab7d1e56d349d10ea` (PL_API_VER 403, libdovi), FFmpeg static
@@ -34,6 +34,12 @@ Pins: mpv `6a981983120a7008d206bfd754837749ab8ea128`, libplacebo
 `FFmpeg version: 9.1`. DoVi FEL option still present (`--vf=format=help` lists
 `enhancement-layer`). The patch applies cleanly to a pristine `6a981983`
 (`patch -Np1 --dry-run`, 0 rejects).
+
+r13 also carries the experimental Win32 build: `packaging/win/build-win.sh`
+(MSYS2 UCRT64) plus Win32 paths in the filter patch (`LoadLibraryExW` VFX
+loader, `CreateProcessW` helper spawn, mpv `osdep/io.h` open/mmap/fstat
+wrappers). Linux output is unchanged; the Windows zip is built by CI and has
+not been validated on live hardware.
 
 ## 2. How to use
 

@@ -104,10 +104,10 @@ index f2c31ef66b..5c61c138bf 100644
  extern const struct mp_user_filter_entry vf_sub;
  extern const struct mp_user_filter_entry vf_vapoursynth;
 diff --git a/meson.build b/meson.build
-index 656d156d0a..09699ce6ea 100644
+index 656d156d0a..8f267dc73d 100644
 --- a/meson.build
 +++ b/meson.build
-@@ -421,6 +421,69 @@ if get_option('fuzzers')
+@@ -421,6 +421,81 @@ if get_option('fuzzers')
      link_flags += ['-fsanitize=address,undefined,fuzzer', '-fno-omit-frame-pointer']
  endif
  
@@ -122,31 +122,41 @@ index 656d156d0a..09699ce6ea 100644
 +cuda_root = ''
 +foreach envvar : ['CUDA_PATH', 'CUDA_HOME', 'CUDA_ROOT']
 +    if cuda_root == ''
-+        cuda_env = run_command('sh', '-c', 'printf %s "$' + envvar + '"',
-+                               check: false).stdout().strip()
++        cuda_env = run_command(python, '-c',
++                               'import os, sys; print(os.environ.get(sys.argv[1], ""), end="")',
++                               envvar, check: false).stdout().strip()
 +        if cuda_env != '' and cc.has_header('cuda.h', args: '-I' + cuda_env / 'include')
 +            cuda_root = cuda_env
 +        endif
 +    endif
 +endforeach
-+if cuda_root == ''
++if cuda_root == '' and not win32
 +    foreach cand : ['/opt/cuda', '/usr/local/cuda', '/usr']
 +        if cuda_root == '' and cc.has_header('cuda.h', args: '-I' + cand / 'include')
 +            cuda_root = cand
 +        endif
 +    endforeach
 +endif
-+if cuda_root == ''
++if cuda_root == '' and not win32
 +    cuda_root = '/usr'      # last resort: headers on the default search path
 +endif
-+cuda_inc = cuda_root / 'include'
++cuda_inc = cuda_root != '' ? cuda_root / 'include' : ''
 +# /usr-style installs put the shared objects in lib/, the toolkit prefixes in
-+# lib64/.
-+cuda_lib_dir = cuda_root == '/usr' ? cuda_root / 'lib' : cuda_root / 'lib64'
-+cuda_h = cc.has_header('cuda.h', args: '-I' + cuda_inc)
-+nvrtc_h = cc.has_header('nvrtc.h', args: '-I' + cuda_inc)
-+cuda_lib = cuda_h ? cc.find_library('cuda', required: false) : dependency('', required: false)
-+nvrtc_lib = nvrtc_h ? cc.find_library('nvrtc', dirs: cuda_lib_dir, required: false) : dependency('', required: false)
++# lib64/, and Windows CUDA toolkits/redists use lib/x64/ (or lib/).
++if win32
++    cuda_lib_dirs = cuda_root != '' ? [cuda_root / 'lib' / 'x64', cuda_root / 'lib'] : []
++else
++    cuda_lib_dirs = cuda_root == '/usr' ? [cuda_root / 'lib'] : [cuda_root / 'lib64']
++endif
++cuda_inc_args = cuda_inc != '' ? ['-I' + cuda_inc] : []
++cuda_h = cc.has_header('cuda.h', args: cuda_inc_args)
++nvrtc_h = cc.has_header('nvrtc.h', args: cuda_inc_args)
++if win32
++    cuda_lib = cuda_h ? cc.find_library('cuda', dirs: cuda_lib_dirs, required: false) : dependency('', required: false)
++else
++    cuda_lib = cuda_h ? cc.find_library('cuda', required: false) : dependency('', required: false)
++endif
++nvrtc_lib = nvrtc_h ? cc.find_library('nvrtc', dirs: cuda_lib_dirs, required: false) : dependency('', required: false)
 +has_vfx = cuda_h and nvrtc_h and cuda_lib.found() and nvrtc_lib.found()
 +features += {'vsr': has_vfx}
 +if has_vfx
@@ -164,9 +174,11 @@ index 656d156d0a..09699ce6ea 100644
 +        'video/filter/dlssnr_proc.c',
 +        'video/filter/vf_dlssnr.c',
 +    )
++    if cuda_inc != ''
 +        flags += ['-I' + cuda_inc]
++    endif
 +    vfx_rpath = get_option('vfx-rpath')
-+    if vfx_rpath != ''
++    if vfx_rpath != '' and not win32
 +        link_flags += ['-Wl,--disable-new-dtags', '-Wl,-rpath,' + vfx_rpath]
 +    endif
 +    message('VFX filters: enabled (vsr, truehdr, vfg, hwup, dlssnr)')
@@ -1732,10 +1744,10 @@ index 0000000000..5999b2be9b
 +void dovi_to_rgb_destroy(struct dovi_to_rgb *c);
 diff --git a/video/filter/vf_dlssnr.c b/video/filter/vf_dlssnr.c
 new file mode 100644
-index 0000000000..8f138a1ec2
+index 0000000000..0b242214c6
 --- /dev/null
 +++ b/video/filter/vf_dlssnr.c
-@@ -0,0 +1,2042 @@
+@@ -0,0 +1,2284 @@
 +/*
 + * vf_dlssnr.c -- DLSS 5 NR (NGX feature 18) as an in-chain mpv filter.
 + *
@@ -1806,23 +1818,35 @@ index 0000000000..8f138a1ec2
 +#include "options/m_option.h"
 +#include "common/msg.h"
 +#include "common/common.h"
++#include "osdep/io.h"
 +#include "osdep/timer.h"
 +
 +#include <cuda.h>
 +#include <errno.h>
 +#include <fcntl.h>
 +#include <math.h>
-+#include <spawn.h>
 +#include <stdbool.h>
 +#include <stdint.h>
 +#include <stdio.h>
 +#include <stdlib.h>
 +#include <string.h>
-+#include <sys/mman.h>
 +#include <sys/stat.h>
++
++#ifdef _WIN32
++#include <windows.h>
++#include <wchar.h>
++#ifndef strtok_r
++#define strtok_r strtok_s
++#endif
++#ifdef _MSC_VER
++#define strcasecmp _stricmp
++#endif
++#else
++#include <spawn.h>
++#include <sys/mman.h>
 +#include <sys/wait.h>
-+#include <time.h>
 +#include <unistd.h>
++#endif
 +
 +#include <libavutil/buffer.h>
 +#include <libavutil/hwcontext.h>
@@ -1907,9 +1931,7 @@ index 0000000000..8f138a1ec2
 +
 +static double now_ms(void)
 +{
-+    struct timespec ts;
-+    clock_gettime(CLOCK_MONOTONIC, &ts);
-+    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
++    return MP_TIME_NS_TO_MS(mp_time_ns());
 +}
 +
 +static inline uint32_t shm_get(const void *base, size_t off)
@@ -2109,7 +2131,11 @@ index 0000000000..8f138a1ec2
 +    uint32_t  shm_seq;
 +    bool      shm_warned;
 +    bool      helper_spawned;
++#ifdef _WIN32
++    HANDLE    helper_proc;
++#else
 +    pid_t     helper_pid;
++#endif
 +    double    helper_spawn_ms;
 +    bool      helper_failed_spawn;
 +    bool      starting_warned;
@@ -2288,16 +2314,115 @@ index 0000000000..8f138a1ec2
 +    p->shm_bytes = 0;
 +}
 +
++static bool helper_proc_active(const struct priv *p)
++{
++#ifdef _WIN32
++    return p->helper_proc != NULL;
++#else
++    return p->helper_pid > 0;
++#endif
++}
++
++static bool path_exists_plain(const char *path)
++{
++#ifdef _WIN32
++    wchar_t wpath[1024];
++    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath,
++                            (int)MP_ARRAY_SIZE(wpath)) <= 0)
++        return false;
++    DWORD attr = GetFileAttributesW(wpath);
++    return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
++#else
++    return access(path, F_OK) == 0;
++#endif
++}
++
++#ifdef _WIN32
++static void ensure_parent_dir_win(const char *path)
++{
++    wchar_t wpath[1024];
++    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath,
++                            (int)MP_ARRAY_SIZE(wpath)) <= 0)
++        return;
++    for (wchar_t *q = wpath; *q; q++) {
++        if (*q == L'/' || *q == L'\\') {
++            if (q == wpath || (q == wpath + 2 && wpath[1] == L':'))
++                continue;
++            wchar_t saved = *q;
++            *q = L'\0';
++            CreateDirectoryW(wpath, NULL);
++            *q = saved;
++        }
++    }
++}
++
++static wchar_t *build_env_with_shm_win(const char *shm_path)
++{
++    if (!shm_path || !shm_path[0])
++        return NULL;
++    wchar_t wshm[1024];
++    if (MultiByteToWideChar(CP_UTF8, 0, shm_path, -1, wshm,
++                            (int)MP_ARRAY_SIZE(wshm)) <= 0)
++        return NULL;
++    wchar_t *env0 = GetEnvironmentStringsW();
++    if (!env0)
++        return NULL;
++
++    size_t orig_len = 0;
++    const wchar_t *p = env0;
++    while (*p) {
++        size_t l = wcslen(p) + 1;
++        orig_len += l;
++        p += l;
++    }
++    const wchar_t prefix[] = L"DLSSNR_SHM=";
++    size_t add_len = wcslen(prefix) + wcslen(wshm) + 1;
++    wchar_t *block = malloc((orig_len + add_len + 1) * sizeof(wchar_t));
++    if (!block) {
++        FreeEnvironmentStringsW(env0);
++        return NULL;
++    }
++    wchar_t *dst = block;
++    p = env0;
++    while (*p) {
++        size_t l = wcslen(p) + 1;
++        if (_wcsnicmp(p, prefix, wcslen(prefix)) != 0) {
++            memcpy(dst, p, l * sizeof(wchar_t));
++            dst += l;
++        }
++        p += l;
++    }
++    FreeEnvironmentStringsW(env0);
++    memcpy(dst, prefix, wcslen(prefix) * sizeof(wchar_t));
++    dst += wcslen(prefix);
++    memcpy(dst, wshm, (wcslen(wshm) + 1) * sizeof(wchar_t));
++    dst += wcslen(wshm) + 1;
++    *dst = L'\0';
++    return block;
++}
++#endif
++
 +static void shm_resolve_path(const struct priv *p, char *path, size_t sz)
 +{
 +    if (p->opts->shm && p->opts->shm[0]) {
 +        snprintf(path, sz, "%s", p->opts->shm);
 +    } else {
 +        const char *env = getenv("DLSSNR_SHM");
-+        if (env && *env)
++        if (env && *env) {
 +            snprintf(path, sz, "%s", env);
-+        else
++        } else {
++#ifdef _WIN32
++            const char *base = getenv("LOCALAPPDATA");
++            if (!base || !*base) base = getenv("TEMP");
++            if (!base || !*base) base = getenv("TMP");
++            if (base && *base)
++                snprintf(path, sz, "%s\\dlssnr\\shm.bin", base);
++            else
++                snprintf(path, sz, "dlssnr-shm.bin");
++#else
 +            snprintf(path, sz, "/tmp/dlssnr-%u/shm.bin", (unsigned)getuid());
++#endif
++        }
 +    }
 +}
 +
@@ -2309,10 +2434,16 @@ index 0000000000..8f138a1ec2
 +    char path[512];
 +    shm_resolve_path(p, path, sizeof(path));
 +
++#ifdef _WIN32
++    ensure_parent_dir_win(path);
++    int oflags = O_RDWR | O_CREAT | O_BINARY | O_CLOEXEC;
++#else
 +    // The default path lives under /tmp, a world-writable directory: refuse a
 +    // symlink, then verify the file is a regular file we own before mapping
 +    // (and possibly ftruncate-ing) it.
-+    p->shm_fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
++    int oflags = O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW;
++#endif
++    p->shm_fd = open(path, oflags, 0600);
 +    if (p->shm_fd < 0) {
 +        if (!p->shm_warned)
 +            MP_ERR(f, "dlssnr: cannot open %s: %s (NR stays off)\n",
@@ -2323,10 +2454,17 @@ index 0000000000..8f138a1ec2
 +
 +    size_t total = shm_total();
 +    struct stat st;
-+    if (fstat(p->shm_fd, &st) != 0 || !S_ISREG(st.st_mode) ||
-+        st.st_uid != getuid()) {
++    if (fstat(p->shm_fd, &st) != 0 || !S_ISREG(st.st_mode)
++#ifndef _WIN32
++        || st.st_uid != getuid()
++#endif
++    ) {
++#ifdef _WIN32
++        MP_ERR(f, "dlssnr: %s is not a regular file (NR stays off)\n", path);
++#else
 +        MP_ERR(f, "dlssnr: %s is not a regular file owned by uid %u "
 +                  "(NR stays off)\n", path, (unsigned)getuid());
++#endif
 +        close(p->shm_fd);
 +        p->shm_fd = -1;
 +        return false;
@@ -2444,6 +2582,21 @@ index 0000000000..8f138a1ec2
 +
 +static void reap_helper_pid(struct priv *p)
 +{
++#ifdef _WIN32
++    if (!p->helper_proc)
++        return;
++    DWORD wr = WaitForSingleObject(p->helper_proc, 0);
++    if (wr == WAIT_OBJECT_0) {
++        DWORD code = 0;
++        if (!GetExitCodeProcess(p->helper_proc, &code) || code != 0)
++            p->helper_failed_spawn = true;
++        CloseHandle(p->helper_proc);
++        p->helper_proc = NULL;
++    } else if (wr == WAIT_FAILED) {
++        CloseHandle(p->helper_proc);
++        p->helper_proc = NULL;
++    }
++#else
 +    if (p->helper_pid <= 0)
 +        return;
 +    int st = 0;
@@ -2455,6 +2608,7 @@ index 0000000000..8f138a1ec2
 +    } else if (w < 0 && errno != EINTR) {
 +        p->helper_pid = 0;
 +    }
++#endif
 +}
 +
 +static void helper_spawn(struct mp_filter *f, struct priv *p, bool force_recheck)
@@ -2464,7 +2618,7 @@ index 0000000000..8f138a1ec2
 +    if (!p->shm) {
 +        char shm_path[512];
 +        shm_resolve_path(p, shm_path, sizeof(shm_path));
-+        if (access(shm_path, F_OK) == 0)
++        if (path_exists_plain(shm_path))
 +            shm_open_map(f, p);
 +    }
 +
@@ -2482,12 +2636,106 @@ index 0000000000..8f138a1ec2
 +        return;
 +
 +    // Never spawn over a still-running spawner child (prevents leaking PIDs).
-+    if (p->helper_pid > 0)
++    if (helper_proc_active(p))
 +        return;
 +
 +    if (p->helper_spawned && !force_recheck)
 +        return;
 +
++#ifdef _WIN32
++    char path[1100] = "";
++    const char *env = getenv("DLSSNR_HELPER");
++    if (env && *env) {
++        snprintf(path, sizeof(path), "%s", env);
++    } else {
++        const char *cands[10];
++        char buf[10][1100];
++        int nc = 0;
++        wchar_t wexe[1024];
++        DWORD wn = GetModuleFileNameW(NULL, wexe, (DWORD)MP_ARRAY_SIZE(wexe));
++        if (wn > 0 && wn < MP_ARRAY_SIZE(wexe)) {
++            char exe[1024];
++            if (WideCharToMultiByte(CP_UTF8, 0, wexe, -1, exe, sizeof(exe),
++                                    NULL, NULL) > 0) {
++                char *sep = NULL;
++                for (char *q = exe; *q; q++)
++                    if (*q == '/' || *q == '\\')
++                        sep = q;
++                if (sep) {
++                    *sep = '\0';
++                    snprintf(buf[nc], sizeof(buf[nc]), "%s\\dlssnr-helper.exe", exe); cands[nc] = buf[nc]; nc++;
++                    snprintf(buf[nc], sizeof(buf[nc]), "%s\\dlssnr-helper.cmd", exe); cands[nc] = buf[nc]; nc++;
++                    snprintf(buf[nc], sizeof(buf[nc]), "%s\\dlssnr_helper.exe", exe); cands[nc] = buf[nc]; nc++;
++                }
++            }
++        }
++        const char *local = getenv("LOCALAPPDATA");
++        if (local && *local) {
++            snprintf(buf[nc], sizeof(buf[nc]), "%s\\dlssnr\\dlssnr-helper.exe", local); cands[nc] = buf[nc]; nc++;
++            snprintf(buf[nc], sizeof(buf[nc]), "%s\\dlssnr\\dlssnr_helper.exe", local); cands[nc] = buf[nc]; nc++;
++        }
++        const char *prof = getenv("USERPROFILE");
++        if (prof && *prof) {
++            snprintf(buf[nc], sizeof(buf[nc]), "%s\\.local\\bin\\dlssnr-helper.exe", prof); cands[nc] = buf[nc]; nc++;
++            snprintf(buf[nc], sizeof(buf[nc]), "%s\\.local\\bin\\dlssnr_helper.exe", prof); cands[nc] = buf[nc]; nc++;
++        }
++        for (int i = 0; i < nc; i++) {
++            if (path_exists_plain(cands[i])) {
++                snprintf(path, sizeof(path), "%s", cands[i]);
++                break;
++            }
++        }
++        if (!path[0])
++            return;
++    }
++
++    char cmd_utf8[1200];
++    const char *base = path;
++    for (const char *q = path; *q; q++)
++        if (*q == '/' || *q == '\\')
++            base = q + 1;
++    size_t plen = strlen(path);
++    bool is_cmd = (plen >= 4 && (_stricmp(path + plen - 4, ".cmd") == 0 ||
++                                 _stricmp(path + plen - 4, ".bat") == 0));
++    bool is_raw_helper = (_stricmp(base, "dlssnr_helper.exe") == 0);
++    if (is_cmd)
++        snprintf(cmd_utf8, sizeof(cmd_utf8), "cmd.exe /d /c \"\"%s\" start\"", path);
++    else if (is_raw_helper)
++        snprintf(cmd_utf8, sizeof(cmd_utf8), "\"%s\"", path);
++    else
++        snprintf(cmd_utf8, sizeof(cmd_utf8), "\"%s\" start", path);
++
++    wchar_t wcmd[2048];
++    if (MultiByteToWideChar(CP_UTF8, 0, cmd_utf8, -1, wcmd,
++                            (int)MP_ARRAY_SIZE(wcmd)) <= 0)
++        return;
++
++    char shm_path[512];
++    shm_resolve_path(p, shm_path, sizeof(shm_path));
++    wchar_t *env_block = build_env_with_shm_win(shm_path);
++
++    STARTUPINFOW si = { .cb = sizeof(si), .dwFlags = STARTF_USESHOWWINDOW, .wShowWindow = SW_HIDE };
++    PROCESS_INFORMATION pi = {0};
++    BOOL ok = CreateProcessW(NULL, wcmd, NULL, NULL, FALSE,
++                             DETACHED_PROCESS | CREATE_NO_WINDOW |
++                             (env_block ? CREATE_UNICODE_ENVIRONMENT : 0),
++                             env_block, NULL, &si, &pi);
++    free(env_block);
++    if (!ok) {
++        MP_WARN(f, "dlssnr: cannot start %s: error %lu (NR will stay off until "
++                   "a helper is running)\n", path, (unsigned long)GetLastError());
++        p->helper_failed_spawn = true;
++        return;
++    }
++    CloseHandle(pi.hThread);
++    p->helper_spawned = true;
++    p->helper_proc = pi.hProcess;
++    p->helper_spawn_ms = now_ms();
++    p->helper_failed_spawn = false;
++    p->starting_warned = false;
++    MP_INFO(f, "dlssnr: helper start launched (pid %lu)\n",
++            (unsigned long)pi.dwProcessId);
++#else
 +    const char *env = getenv("DLSSNR_HELPER");
 +    const char *home = getenv("HOME");
 +    char path[1024];
@@ -2528,6 +2776,7 @@ index 0000000000..8f138a1ec2
 +    p->helper_failed_spawn = false;
 +    p->starting_warned = false;
 +    MP_INFO(f, "dlssnr: helper start launched (pid %d)\n", (int)pid);
++#endif
 +}
 +
 +// ── CUDA context ──────────────────────────────────────────────────────────
@@ -2863,8 +3112,7 @@ index 0000000000..8f138a1ec2
 +            if (shm_get(base, SHM_HELPER_STATE) != HELPER_RUNNING)
 +                return false;
 +        }
-+        struct timespec ts = {0, 200000};    // 200 us
-+        nanosleep(&ts, NULL);
++        mp_sleep_ns(200000);                 // 200 us
 +    }
 +
 +    if (shm_get(base, SHM_ANSWERED_W) != (uint32_t)w ||
@@ -3665,7 +3913,7 @@ index 0000000000..8f138a1ec2
 +    p->helper_dead = false;     // a seek is the retry point for a dead helper
 +    reap_helper_pid(p);
 +    if (!p->shm || shm_get(p->shm, SHM_HELPER_STATE) != HELPER_RUNNING) {
-+        if (p->helper_pid <= 0) {
++        if (!helper_proc_active(p)) {
 +            p->helper_spawned = false;
 +            p->helper_spawn_ms = 0;
 +        }
@@ -3683,6 +3931,12 @@ index 0000000000..8f138a1ec2
 +{
 +    struct priv *p = f->priv;
 +    reap_helper_pid(p);
++#ifdef _WIN32
++    if (p->helper_proc) {
++        CloseHandle(p->helper_proc);
++        p->helper_proc = NULL;
++    }
++#endif
 +
 +    bool ctx_pushed = false;
 +    if (p->cuda_ref && p->cuda_ref->ctx) {
@@ -4408,10 +4662,10 @@ index 0000000000..990281bc89
 +};
 diff --git a/video/filter/vf_truehdr.c b/video/filter/vf_truehdr.c
 new file mode 100644
-index 0000000000..faf6a51501
+index 0000000000..ee8765d047
 --- /dev/null
 +++ b/video/filter/vf_truehdr.c
-@@ -0,0 +1,1160 @@
+@@ -0,0 +1,1158 @@
 +// src/mpv/video/filter/vf_truehdr.c
 +// VFX TrueHDR (SDR → HDR10 up-conversion) — the VFX SDK's AI up-conversion
 +// effect, attached **after** `vf_vsr` (approach in
@@ -4452,6 +4706,7 @@ index 0000000000..faf6a51501
 +#include "options/m_option.h"
 +#include "common/msg.h"
 +#include "common/common.h"
++#include "osdep/timer.h"
 +
 +#include <cuda.h>
 +#include <stdbool.h>
@@ -4460,7 +4715,6 @@ index 0000000000..faf6a51501
 +#include <string.h>
 +#include <stdio.h>
 +#include <math.h>
-+#include <time.h>
 +#include <libavutil/buffer.h>
 +#include <libavutil/hwcontext.h>
 +#include <libavutil/hwcontext_cuda.h>
@@ -4471,9 +4725,7 @@ index 0000000000..faf6a51501
 +
 +static double truehdr_now_ms(void)
 +{
-+    struct timespec ts;
-+    clock_gettime(CLOCK_MONOTONIC, &ts);
-+    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
++    return MP_TIME_NS_TO_MS(mp_time_ns());
 +}
 +
 +// ── Options ────────────────────────────────────────────────────────────────
@@ -5574,10 +5826,10 @@ index 0000000000..faf6a51501
 +};
 diff --git a/video/filter/vf_vfg.c b/video/filter/vf_vfg.c
 new file mode 100644
-index 0000000000..eeebc864f1
+index 0000000000..04c4c0659b
 --- /dev/null
 +++ b/video/filter/vf_vfg.c
-@@ -0,0 +1,1615 @@
+@@ -0,0 +1,1613 @@
 +/*
 + * vf_vfg.c -- AI frame interpolation via NVIDIA VFX SDK VideoFrameGeneration
 + *
@@ -5720,6 +5972,7 @@ index 0000000000..eeebc864f1
 +#include "options/m_option.h"
 +#include "common/msg.h"
 +#include "common/common.h"
++#include "osdep/timer.h"
 +#include "mpv/client.h"   // struct mpv_node (set/get for custom option types)
 +
 +#include <cuda.h>
@@ -5727,7 +5980,6 @@ index 0000000000..eeebc864f1
 +#include <stdbool.h>
 +#include <stdlib.h>
 +#include <string.h>
-+#include <time.h>
 +
 +#include <libavutil/buffer.h>
 +#include <libavutil/hwcontext.h>
@@ -5777,9 +6029,7 @@ index 0000000000..eeebc864f1
 +
 +static double vfg_now_ms(void)
 +{
-+    struct timespec ts;
-+    clock_gettime(CLOCK_MONOTONIC, &ts);
-+    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
++    return MP_TIME_NS_TO_MS(mp_time_ns());
 +}
 +
 +static void f_reset(struct mp_filter *f);   // defined after the scheduling section (vf-command needs it)
@@ -7195,10 +7445,10 @@ index 0000000000..eeebc864f1
 +};
 diff --git a/video/filter/vf_vsr.c b/video/filter/vf_vsr.c
 new file mode 100644
-index 0000000000..c084800374
+index 0000000000..5203ae4843
 --- /dev/null
 +++ b/video/filter/vf_vsr.c
-@@ -0,0 +1,1417 @@
+@@ -0,0 +1,1414 @@
 +/*
 + * vf_vsr.c -- Video Super Resolution filter via NVIDIA VFX SDK
 + *
@@ -7242,14 +7492,11 @@ index 0000000000..c084800374
 +#include "vsr_internal.h"
 +#include "cuda_shared.h"
 +#include "dovi_to_rgb.h"
-+
-+#include <time.h>
++#include "osdep/timer.h"
 +
 +static double vsr_now_ms(void)
 +{
-+    struct timespec ts;
-+    clock_gettime(CLOCK_MONOTONIC, &ts);
-+    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
++    return MP_TIME_NS_TO_MS(mp_time_ns());
 +}
 +
 +// ── Options ────────────────────────────────────────────────────────────────
@@ -8618,10 +8865,10 @@ index 0000000000..c084800374
 +};
 diff --git a/video/filter/vfg_proc.c b/video/filter/vfg_proc.c
 new file mode 100644
-index 0000000000..9ef98da027
+index 0000000000..757b6e34eb
 --- /dev/null
 +++ b/video/filter/vfg_proc.c
-@@ -0,0 +1,351 @@
+@@ -0,0 +1,350 @@
 +// src/mpv/video/filter/vfg_proc.c
 +// VFG (VideoFrameGeneration) engine wrapper implementation (interface in
 +// vfg_proc.h).
@@ -8639,7 +8886,6 @@ index 0000000000..9ef98da027
 +#include <cuda.h>
 +#include <stdio.h>
 +#include <string.h>
-+#include <unistd.h>
 +
 +#define VFG_INPUT0_IMAGE  "SrcImage0"
 +#define VFG_INPUT1_IMAGE  "SrcImage1"
@@ -9057,10 +9303,10 @@ index 0000000000..55efa9657f
 +void vfg_destroy(struct vfg_context *c);
 diff --git a/video/filter/vfx_loader.c b/video/filter/vfx_loader.c
 new file mode 100644
-index 0000000000..9f8d2a5672
+index 0000000000..f998a3b72b
 --- /dev/null
 +++ b/video/filter/vfx_loader.c
-@@ -0,0 +1,298 @@
+@@ -0,0 +1,565 @@
 +// src/mpv/video/filter/vfx_loader.c
 +// VFX library locator/loader layer, sole implementation (interface in
 +// vfx_loader.h) — a pure move out of vsr_proc.c: search order, log text,
@@ -9068,13 +9314,118 @@ index 0000000000..9f8d2a5672
 +// all verbatim unchanged.
 +#include "vfx_loader.h"
 +
++#ifdef _WIN32
++#include <windows.h>
++#include <wchar.h>
++#else
 +#include <dirent.h>
 +#include <dlfcn.h>
++#include <unistd.h>
++#endif
++#include <stdint.h>
 +#include <stdio.h>
 +#include <stdlib.h>
 +#include <string.h>
-+#include <unistd.h>
 +#include "osdep/threads.h"
++
++#ifdef _WIN32
++static wchar_t *vfx_utf8_to_wide(const char *s, wchar_t *buf, size_t n)
++{
++    if (!s || MultiByteToWideChar(CP_UTF8, 0, s, -1, buf, (int)n) <= 0)
++        return NULL;
++    return buf;
++}
++
++static bool vfx_getenv_utf8(const char *name, char *out, size_t sz)
++{
++    wchar_t wname[128];
++    if (!vfx_utf8_to_wide(name, wname, sizeof(wname) / sizeof(wname[0])))
++        return false;
++    const wchar_t *wv = _wgetenv(wname);
++    if (!wv || !*wv)
++        return false;
++    return WideCharToMultiByte(CP_UTF8, 0, wv, -1, out, (int)sz, NULL, NULL) > 0;
++}
++
++static void vfx_append_slash(char *dir, size_t sz)
++{
++    size_t len = strlen(dir);
++    if (len > 0 && len + 1 < sz && dir[len - 1] != '/' && dir[len - 1] != '\\') {
++        dir[len] = '\\';
++        dir[len + 1] = '\0';
++    }
++}
++
++static void *vfx_dlopen(const char *path, bool global_flag)
++{
++    (void)global_flag;
++    wchar_t wpath[1024];
++    if (!vfx_utf8_to_wide(path, wpath, sizeof(wpath) / sizeof(wpath[0])))
++        return NULL;
++    return (void *)LoadLibraryExW(wpath, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
++}
++
++static void *vfx_dlsym(void *lib, const char *name)
++{
++    return (void *)(uintptr_t)GetProcAddress((HMODULE)lib, name);
++}
++
++static void vfx_dlclose(void *lib)
++{
++    if (lib)
++        FreeLibrary((HMODULE)lib);
++}
++
++static const char *vfx_dlerror(void)
++{
++    static __thread char msg[256];
++    DWORD err = GetLastError();
++    if (!err)
++        return "unknown error";
++    DWORD n = FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
++                             NULL, err, 0, msg, sizeof(msg), NULL);
++    while (n > 0 && (msg[n - 1] == '\r' || msg[n - 1] == '\n'))
++        msg[--n] = '\0';
++    if (n == 0)
++        snprintf(msg, sizeof(msg), "error %lu", (unsigned long)err);
++    return msg;
++}
++
++static bool vfx_readable(const char *path)
++{
++    wchar_t wpath[1024];
++    if (!vfx_utf8_to_wide(path, wpath, sizeof(wpath) / sizeof(wpath[0])))
++        return false;
++    DWORD attr = GetFileAttributesW(wpath);
++    return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
++}
++#else
++static void *vfx_dlopen(const char *path, bool global_flag)
++{
++    return dlopen(path, RTLD_NOW | (global_flag ? RTLD_GLOBAL : RTLD_LOCAL));
++}
++
++static void *vfx_dlsym(void *lib, const char *name)
++{
++    return dlsym(lib, name);
++}
++
++static void vfx_dlclose(void *lib)
++{
++    if (lib)
++        dlclose(lib);
++}
++
++static const char *vfx_dlerror(void)
++{
++    return dlerror();
++}
++
++static bool vfx_readable(const char *path)
++{
++    return access(path, R_OK) == 0;
++}
++#endif
 +
 +// ── library handles and symbol table (process-wide singleton) ──────────
 +
@@ -9121,10 +9472,10 @@ index 0000000000..9f8d2a5672
 +    pfn_NvCVImage_Transfer  = NULL;
 +    for (int i = 0; i < g_npreload; i++)
 +        if (g_preload[i])
-+            dlclose(g_preload[i]);
++            vfx_dlclose(g_preload[i]);
 +    g_npreload = 0;
-+    if (g_vfx_lib)  dlclose(g_vfx_lib);
-+    if (g_nvcv_lib) dlclose(g_nvcv_lib);
++    if (g_vfx_lib)  vfx_dlclose(g_vfx_lib);
++    if (g_nvcv_lib) vfx_dlclose(g_nvcv_lib);
 +    g_vfx_lib = NULL;
 +    g_nvcv_lib = NULL;
 +}
@@ -9137,10 +9488,10 @@ index 0000000000..9f8d2a5672
 +
 +#define LOAD_SYM(LIB, NAME)                                      \
 +    do {                                                          \
-+        pfn_##NAME = (PFN_##NAME)dlsym(LIB, #NAME);             \
++        pfn_##NAME = (PFN_##NAME)vfx_dlsym(LIB, #NAME);           \
 +        if (!pfn_##NAME) {                                        \
 +            fprintf(stderr, "VSR: dlsym(" #NAME ") failed: %s\n", \
-+                    dlerror());                                   \
++                    vfx_dlerror());                               \
 +            /* A half-loaded library must not look loaded on the next call: */ \
 +            vfx_reset_all();                                      \
 +            return false;                                         \
@@ -9150,6 +9501,132 @@ index 0000000000..9f8d2a5672
 +static bool vfx_load_libraries_locked(void) {
 +    if (g_vfx_lib) return true;
 +
++#ifdef _WIN32
++    char sdk_env_dir[1100] = "";
++    char exe_dir[1100] = "", exe_sub_dir[1100] = "";
++    char localapp_dir[1100] = "", homedir_path[1100] = "";
++    char progfiles_dir[1100] = "";
++    char dev_vfx[1100] = "", dev_build_lib[1100] = "";
++
++    if (vfx_getenv_utf8("NV_VIDEO_EFFECTS_PATH", sdk_env_dir, 1024)) {
++        if (strcmp(sdk_env_dir, "USE_APP_PATH") == 0)
++            sdk_env_dir[0] = '\0';
++        else
++            vfx_append_slash(sdk_env_dir, sizeof(sdk_env_dir));
++    }
++    if (vfx_getenv_utf8("LOCALAPPDATA", localapp_dir, 1024)) {
++        vfx_append_slash(localapp_dir, sizeof(localapp_dir));
++        size_t len = strlen(localapp_dir);
++        snprintf(localapp_dir + len, sizeof(localapp_dir) - len, "vsr-player\\");
++    }
++    if (vfx_getenv_utf8("USERPROFILE", homedir_path, 1024)) {
++        vfx_append_slash(homedir_path, sizeof(homedir_path));
++        size_t len = strlen(homedir_path);
++        snprintf(homedir_path + len, sizeof(homedir_path) - len, ".local\\lib\\vsr-player\\");
++    }
++    if (vfx_getenv_utf8("ProgramFiles", progfiles_dir, 1024)) {
++        vfx_append_slash(progfiles_dir, sizeof(progfiles_dir));
++        size_t len = strlen(progfiles_dir);
++        snprintf(progfiles_dir + len, sizeof(progfiles_dir) - len,
++                 "NVIDIA Corporation\\NVIDIA Video Effects\\");
++    }
++    {
++        wchar_t wexe[1024];
++        DWORD wn = GetModuleFileNameW(NULL, wexe, sizeof(wexe) / sizeof(wexe[0]));
++        if (wn > 0 && wn < sizeof(wexe) / sizeof(wexe[0])) {
++            char exe[1024];
++            if (WideCharToMultiByte(CP_UTF8, 0, wexe, -1, exe, sizeof(exe), NULL, NULL) > 0) {
++                char *sep = NULL;
++                for (char *p = exe; *p; p++)
++                    if (*p == '/' || *p == '\\')
++                        sep = p;
++                if (sep) {
++                    bool in_build = strstr(exe, "/build/") || strstr(exe, "\\build\\");
++                    *sep = '\0';
++                    snprintf(exe_dir, sizeof(exe_dir), "%s\\", exe);
++                    snprintf(exe_sub_dir, sizeof(exe_sub_dir), "%s\\vsr-player\\", exe);
++                    if (in_build) {
++                        snprintf(dev_vfx, sizeof(dev_vfx),
++                                 "%s\\..\\..\\..\\third_party\\nvvfx\\lib\\", exe);
++                        snprintf(dev_build_lib, sizeof(dev_build_lib),
++                                 "%s\\..\\..\\..\\build\\lib\\", exe);
++                    }
++                }
++            }
++        }
++    }
++    const char *search[] = {
++#ifdef VSR_INSTALL_LIBDIR
++        VSR_INSTALL_LIBDIR,
++#endif
++        sdk_env_dir,
++        dev_vfx,
++        exe_sub_dir,
++        exe_dir,
++        localapp_dir,
++        homedir_path,
++        dev_build_lib,
++        progfiles_dir,
++    };
++    const char *nvvfx_dir = NULL;
++    int n_search = sizeof(search) / sizeof(search[0]);
++    for (int i = 0; i < n_search; i++) {
++        if (!search[i] || !search[i][0]) continue;
++        char path1[1200], path2[1200];
++        snprintf(path1, sizeof(path1), "%s%s", search[i], "NVCVImage.dll");
++        snprintf(path2, sizeof(path2), "%s%s", search[i], "NVVideoEffects.dll");
++        if (vfx_readable(path1) && vfx_readable(path2)) { nvvfx_dir = search[i]; break; }
++    }
++    if (!nvvfx_dir) {
++        fprintf(stderr, "VSR: nvvfx libs not found\n");
++        return false;
++    }
++
++    // Topological preload order for NVIDIA Maxine VFX on Windows. CUDA 12 / 13
++    // runtime DLLs and optional features (TrueHDR / VFG) are existence-checked
++    // before LoadLibraryExW so absent SDK-generation or toolkit DLLs skip cleanly.
++    const char *libs[] = {
++        "cudart64_12.dll", "cudart64_13.dll",
++        "nppc64_12.dll", "nppial64_12.dll", "nppicc64_12.dll", "nppidei64_12.dll",
++        "nppig64_12.dll", "nppif64_12.dll", "nppim64_12.dll", "nppist64_12.dll",
++        "nppitc64_12.dll",
++        "nppc64_13.dll", "nppial64_13.dll", "nppicc64_13.dll", "nppidei64_13.dll",
++        "nppig64_13.dll", "nppif64_13.dll", "nppim64_13.dll", "nppist64_13.dll",
++        "nppitc64_13.dll",
++        "cudnn64_9.dll", "cudnn64_8.dll",
++        "NVCVImage.dll",
++        "nvngxruntime.dll", "nvngx_vsr.dll",
++        "NVVideoEffects.dll", "nvVFXVideoSuperRes.dll",
++        "nvngx_truehdr.dll", "nvVFXVideoFrameGeneration.dll", "nvVFXTrueHDR.dll",
++    };
++    int nlibs = sizeof(libs) / sizeof(libs[0]);
++    for (int i = 0; i < nlibs; i++) {
++        char path[1200];
++        snprintf(path, sizeof(path), "%s%s", nvvfx_dir, libs[i]);
++        bool is_opt_feat = strcmp(libs[i], "nvVFXVideoFrameGeneration.dll") == 0 ||
++                           strcmp(libs[i], "nvVFXTrueHDR.dll") == 0 ||
++                           strcmp(libs[i], "nvngx_truehdr.dll") == 0;
++        if (!vfx_readable(path)) {
++            if (is_opt_feat) {
++                fprintf(stderr, "VSR: %s unavailable (this VFX SDK has no %s)\n",
++                        strcmp(libs[i], "nvVFXVideoFrameGeneration.dll") == 0
++                            ? "VFG" : "TrueHDR", libs[i]);
++            }
++            continue;
++        }
++        void *h = vfx_dlopen(path, true);
++        if (!h)
++            fprintf(stderr, "VSR: dlopen(%s): %s\n", libs[i], vfx_dlerror());
++        else
++            vfx_remember(h);
++    }
++
++    char path[1200];
++    snprintf(path, sizeof(path), "%s%s", nvvfx_dir, "NVVideoEffects.dll");
++    g_vfx_lib = vfx_dlopen(path, true);
++    snprintf(path, sizeof(path), "%s%s", nvvfx_dir, "NVCVImage.dll");
++    g_nvcv_lib = vfx_dlopen(path, false);
++#else
 +    // Find nvvfx lib directory — try common locations
 +    const char *home = getenv("HOME");
 +    char homedir_path[1024] = "";
@@ -9201,7 +9678,7 @@ index 0000000000..9f8d2a5672
 +        if (!search[i] || !search[i][0]) continue;       // skip NULL or empty
 +        char path[1024];
 +        snprintf(path, sizeof(path), "%s%s", search[i], "libNVCVImage.so");
-+        if (access(path, R_OK) == 0) { nvvfx_dir = search[i]; break; }
++        if (vfx_readable(path)) { nvvfx_dir = search[i]; break; }
 +    }
 +    if (!nvvfx_dir) {
 +        fprintf(stderr, "VSR: nvvfx libs not found\n");
@@ -9228,11 +9705,11 @@ index 0000000000..9f8d2a5672
 +        for (int i = 0; i < 3; i++) {
 +            char path[1024];
 +            snprintf(path, sizeof(path), "%s%s", nvvfx_dir, trt10[i]);
-+            if (access(path, R_OK) != 0)
++            if (!vfx_readable(path))
 +                continue;   // 1.3+: no TRT10 chain in the directory, skip normally
-+            void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
++            void *h = vfx_dlopen(path, false);
 +            if (!h)
-+                fprintf(stderr, "VSR: dlopen(%s): %s\n", trt10[i], dlerror());
++                fprintf(stderr, "VSR: dlopen(%s): %s\n", trt10[i], vfx_dlerror());
 +            else
 +                vfx_remember(h);
 +        }
@@ -9273,15 +9750,15 @@ index 0000000000..9f8d2a5672
 +        if ((strcmp(libs[i], "libnvVFXVideoFrameGeneration.so") == 0 ||
 +             strcmp(libs[i], "libnvVFXTrueHDR.so") == 0 ||
 +             strcmp(libs[i], "libnvidia-ngx-truehdr.so") == 0) &&
-+            access(path, R_OK) != 0) {
++            !vfx_readable(path)) {
 +            fprintf(stderr, "VSR: %s unavailable (this VFX SDK has no %s)\n",
 +                    strcmp(libs[i], "libnvVFXVideoFrameGeneration.so") == 0
 +                        ? "VFG" : "TrueHDR", libs[i]);
 +            continue;
 +        }
-+        void *h = dlopen(path, RTLD_NOW | RTLD_GLOBAL);
++        void *h = vfx_dlopen(path, true);
 +        if (!h) {
-+            fprintf(stderr, "VSR: dlopen(%s): %s\n", libs[i], dlerror());
++            fprintf(stderr, "VSR: dlopen(%s): %s\n", libs[i], vfx_dlerror());
 +            // Continue — some libs might be missing but others work
 +        } else {
 +            vfx_remember(h);
@@ -9291,9 +9768,10 @@ index 0000000000..9f8d2a5672
 +    // Retrieve handles for the two we need symbols from
 +    char path[1024];
 +    snprintf(path, sizeof(path), "%s%s", nvvfx_dir, "libVideoFX.so");
-+    g_vfx_lib = dlopen(path, RTLD_NOW | RTLD_GLOBAL);
++    g_vfx_lib = vfx_dlopen(path, true);
 +    snprintf(path, sizeof(path), "%s%s", nvvfx_dir, "libNVCVImage.so");
-+    g_nvcv_lib = dlopen(path, RTLD_NOW);
++    g_nvcv_lib = vfx_dlopen(path, false);
++#endif
 +    if (!g_vfx_lib || !g_nvcv_lib) {
 +        fprintf(stderr, "VSR: core libs failed\n");
 +        vfx_reset_all();
@@ -9305,7 +9783,7 @@ index 0000000000..9f8d2a5672
 +    LOAD_SYM(g_vfx_lib,  NvVFX_SetU32);
 +    // Optional, not LOAD_SYM: a library without SetF32 must not break
 +    // VSR/TrueHDR. Only the VFG float-timestep path needs it.
-+    pfn_NvVFX_SetF32 = (PFN_NvVFX_SetF32)dlsym(g_vfx_lib, "NvVFX_SetF32");
++    pfn_NvVFX_SetF32 = (PFN_NvVFX_SetF32)vfx_dlsym(g_vfx_lib, "NvVFX_SetF32");
 +    LOAD_SYM(g_vfx_lib,  NvVFX_SetImage);
 +    LOAD_SYM(g_vfx_lib,  NvVFX_GetImage);
 +    LOAD_SYM(g_vfx_lib,  NvVFX_SetCudaStream);
@@ -9319,11 +9797,43 @@ index 0000000000..9f8d2a5672
 +    // startup, low frequency): the HOME install and the dev tree may be of
 +    // different generations, and the log must distinguish them, otherwise
 +    // "which SDK version was measured" is untraceable.
-+    // Generation criterion: libnvVFXVideoFrameGeneration.so present ⇒ 1.3+;
-+    // absent ⇒ older.
++    // Generation criterion: libnvVFXVideoFrameGeneration.so /
++    // nvVFXVideoFrameGeneration.dll present ⇒ 1.3+; absent ⇒ older.
 +    bool has_vfg = false;
 +    bool has_truehdr = false;
 +    char ngx_vsr_ver[256] = "";
++#ifdef _WIN32
++    char pattern[1200];
++    snprintf(pattern, sizeof(pattern), "%s*", nvvfx_dir);
++    wchar_t wpattern[1200];
++    if (vfx_utf8_to_wide(pattern, wpattern, sizeof(wpattern) / sizeof(wpattern[0]))) {
++        WIN32_FIND_DATAW fd;
++        HANDLE fh = FindFirstFileW(wpattern, &fd);
++        if (fh != INVALID_HANDLE_VALUE) {
++            do {
++                char name[256];
++                if (WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1,
++                                        name, sizeof(name), NULL, NULL) <= 0)
++                    continue;
++                if (_stricmp(name, "nvVFXVideoFrameGeneration.dll") == 0)
++                    has_vfg = true;
++                else if (_stricmp(name, "nvVFXTrueHDR.dll") == 0)
++                    has_truehdr = true;
++                else if (_stricmp(name, "nvngx_vsr.dll") == 0)
++                    snprintf(ngx_vsr_ver, sizeof(ngx_vsr_ver), "%s", name);
++            } while (FindNextFileW(fh, &fd));
++            FindClose(fh);
++        }
++    }
++    char resolved_buf[1024] = "";
++    wchar_t wdir[1024], wres[1024];
++    if (vfx_utf8_to_wide(nvvfx_dir, wdir, sizeof(wdir) / sizeof(wdir[0])) &&
++        _wfullpath(wres, wdir, sizeof(wres) / sizeof(wres[0]))) {
++        WideCharToMultiByte(CP_UTF8, 0, wres, -1,
++                            resolved_buf, sizeof(resolved_buf), NULL, NULL);
++    }
++    const char *resolved_dir = resolved_buf[0] ? resolved_buf : NULL;
++#else
 +    DIR *dir = opendir(nvvfx_dir);
 +    if (dir) {
 +        struct dirent *ent;
@@ -9339,13 +9849,16 @@ index 0000000000..9f8d2a5672
 +        closedir(dir);
 +    }
 +    char *resolved_dir = realpath(nvvfx_dir, NULL);   // print the canonical absolute path (otherwise it is a concatenated ".." path)
++#endif
 +    fprintf(stderr, "VSR: NvVFX libraries loaded (nvvfx dir=%s, gen=%s%s%s%s)\n",
 +            resolved_dir ? resolved_dir : nvvfx_dir,
 +            has_vfg ? "1.3+ (VideoFrameGeneration present)"
 +                    : "legacy (no VideoFrameGeneration)",
 +            has_truehdr ? ", TrueHDR" : "",
 +            ngx_vsr_ver[0] ? ", ngx-vsr=" : "", ngx_vsr_ver);
++#ifndef _WIN32
 +    free(resolved_dir);
++#endif
 +    return true;
 +}
 +
@@ -9520,22 +10033,18 @@ index 0000000000..3f04bac457
 +void vsr_destroy(struct vsr_context *c);
 diff --git a/video/filter/vsr_proc.c b/video/filter/vsr_proc.c
 new file mode 100644
-index 0000000000..ddc2a90711
+index 0000000000..f2bc815849
 --- /dev/null
 +++ b/video/filter/vsr_proc.c
-@@ -0,0 +1,370 @@
+@@ -0,0 +1,366 @@
 +#include "vsr_internal.h"
 +#include "vfx_loader.h"
 +
 +#include <cuda.h>
-+#include <dirent.h>
-+#include <dlfcn.h>
 +#include <stdarg.h>
 +#include <stdio.h>
 +#include <stdlib.h>
 +#include <string.h>
-+#include <time.h>
-+#include <unistd.h>
 +
 +
 +// ── Types from nvCVImage.h / nvVideoEffects.h (C-compatible) ────────────

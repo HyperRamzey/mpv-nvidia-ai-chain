@@ -263,5 +263,42 @@ do
     os.remove(shm)
 end
 
+-- 7. Windows raw helper mode: uses %LOCALAPPDATA%\dlssnr\shm.bin and signals SHM_QUIT
+do
+    local shm = make_tmp_shm()
+    write_shm(shm, 0x32524E47, 20, 4)
+    local orig_cfg = package.config
+    local orig_env = os.getenv
+
+    package.config = "\\\n;\n?\n!\n-\n"
+    os.getenv = function(k)
+        if k == "LOCALAPPDATA" then return test_state_home end
+        if k == "DLSSNR_HELPER" then return "C:\\dlssnr\\dlssnr_helper.exe" end
+        if k == "DLSSNR_SHM" then return shm end
+        return real_getenv(k)
+    end
+    -- Raw helper (dlssnr_helper.exe) takes no verb on Windows: force-off must
+    -- signal SHM_QUIT instead of spawning `cmd /c ... stop`.
+    local p = new_player(nil)
+    local f = assert(io.open(shm, "rb"))
+    f:seek("set", 28)
+    local quit_before = f:read(4)
+    f:close()
+    equal(quit_before, "\0\0\0\0", "win raw helper: quit initially 0")
+
+    p.bindings["dlssnr-on"]()
+    equal(p.api.status().nr_on, true, "win raw helper: SHM ready adopts NR immediately")
+    p.bindings["dlssnr-force-off"]()
+    local f2 = assert(io.open(shm, "rb"))
+    f2:seek("set", 28)
+    local quit_after = f2:read(4)
+    f2:close()
+    equal(quit_after, "\1\0\0\0", "win raw helper: force-off sets SHM_QUIT=1")
+
+    package.config = orig_cfg
+    os.getenv = orig_env
+    os.remove(shm)
+end
+
 os.execute(string.format("rm -rf %q", test_state_home))
 print("nr-toggle tests passed")

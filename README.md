@@ -1,15 +1,17 @@
-# NVIDIA AI video chain for mpv (Linux)
+# NVIDIA AI video chain for mpv (Linux & experimental Windows)
 
 Four NVIDIA NGX filters compiled into mpv, plus **DLSS 5 NeuralRender** as an
 in-chain filter, driven by a profile set that picks the right chain per source.
 
 **Experimental:** the new Dolby Vision reconstruction path has not yet been
-validated on an NVIDIA GPU with P5, P8.1 or P7 FEL/MEL samples. The project
-currently targets Linux; Windows gpu-next builds have not been verified.
+validated on an NVIDIA GPU with P5, P8.1 or P7 FEL/MEL samples. The Windows
+build, packaging (`packaging/win/`) and Win32 runtime paths are exercised by the
+MSYS2 CI job but have **not** been tested on a live Windows machine.
 
 Built for an Arch / KDE Wayland desktop with an RTX 5070 and a 2560×1440 165 Hz
-panel. Nothing here is Windows-specific; the only Wine dependency is the NR
-helper (NGX feature 18 is D3D12-only on Linux).
+panel. The filter chain is OS-neutral; on Linux the NR helper runs under Wine
+(NGX feature 18 is D3D12-only), while the experimental Windows bundle runs the
+same helper natively.
 
 ```
 nvdec  ->  hwup  ->  dlssnr   ->  [vsr]   ->  truehdr  ->  vfg   ->  gpu-next
@@ -33,7 +35,7 @@ filter and not a Vulkan layer.
 | --- | --- |
 | `vfx-filters.patch` | NVIDIA filters and experimental Dolby Vision reconstruction, based on mpv `6a981983` |
 | `PKGBUILD`, `mpv.install`, `find-deps.py` | Arch package that builds mpv + static libplacebo + static FFmpeg + the filters |
-| `packaging/` | Debian/Ubuntu builder (sources the PKGBUILD) and the system-wide `mpv-ai` wrapper |
+| `packaging/` | Debian/Ubuntu builder (`deb/build-deb.sh`), Windows MSYS2 portable builder (`win/build-win.sh`, `win/mpv-ai.cmd`), and the Linux `mpv-ai` wrapper |
 | `ai.conf` | Three resolution-based auto profiles + `[ai]` |
 | `input.conf` | NeuralScreen-style keybindings for all DLSS 5 & VFX settings (60% keyboard layout) |
 | `scripts/vfg-sync.lua` | Keeps VFG's output cap equal to the current display refresh |
@@ -41,7 +43,7 @@ filter and not a Vulkan layer.
 | `scripts/beam-sim.lua` | CRT beam controller: subframes/gain from refresh + source fps, live tuning, OSD |
 | `shaders/crt-beam-sim.glsl` | CRT beam simulator (Blur Busters rolling scan, per-pixel MPRT) |
 | [mpv-ai-extension](https://github.com/HyperRamzey/mpv-ai-extension) | Chromium/Helium MV3 extension + native messaging host (separate repo) |
-| `.github/workflows/` | `ci.yml` (fast gates) and `release.yml` (Arch + Debian packages → GitHub release) |
+| `.github/workflows/` | `ci.yml` (fast gates) and `release.yml` (Arch + Debian packages + experimental Windows zip → GitHub release) |
 | `docs/AI-CHAIN.md` | Operation manual: resolution/DoVi policy, trap list, rebuild |
 | `docs/DLSS5-NR-PLAN.md` | Design of record for the NR filter: constraints, composite, every measured number |
 | `docs/CRT-BEAM.md` | Beam simulator: the published algorithm, the one deviation, measured evidence, limits |
@@ -49,8 +51,9 @@ filter and not a Vulkan layer.
 
 ## Requirements
 
-- **Arch Linux** (PKGBUILD) or **Ubuntu 24.04** (`packaging/deb/build-deb.sh`);
-  the patch itself is distro-neutral.
+- **Arch Linux** (`PKGBUILD`), **Ubuntu 24.04** (`packaging/deb/build-deb.sh`),
+  or **Windows x86_64 (MSYS2 UCRT64/MINGW64, untested)** (`packaging/win/build-win.sh`);
+  the patch itself is OS-neutral.
 - **RTX 50-series (Blackwell)** for DLSS 5 NR — NGX feature 18. VSR / TrueHDR /
   VFG work on older NGX-capable cards; `dlssnr` does not.
 - **NVIDIA driver** tested on 615.78.08. The Arch package hard-depends on `cuda`
@@ -89,6 +92,17 @@ git clone https://github.com/mpv-player/mpv && cd mpv
 git checkout 6a981983120a7008d206bfd754837749ab8ea128
 patch -Np1 --dry-run -i ../vfx-filters.patch
 ```
+
+### Windows (MSYS2 UCRT64/MINGW64 — untested on live Windows)
+
+```sh
+packaging/win/build-win.sh
+```
+
+Notes for Windows runtime:
+- Launch with `mpv-ai.cmd` (or pass `--vo=gpu-next --gpu-api=vulkan` with `--profile=ai`). `gpu-next` defaults to D3D11 on Windows, whereas mpv only provides CUDA zero-copy interop on Vulkan/OpenGL (`hwdec_cuda_vk.c`).
+- Place NVIDIA Maxine VFX SDK 1.3 DLLs (`NVVideoEffects.dll`, `NVCVImage.dll`, `nvngx_vsr.dll`, `nvVFX*.dll`, `npp*64_12.dll`, `cudart64_12.dll`) in `vsr-player\` next to `mpv.exe`, `%ProgramFiles%\NVIDIA Corporation\NVIDIA Video Effects\`, `%LOCALAPPDATA%\vsr-player\`, or point `NV_VIDEO_EFFECTS_PATH` to the SDK folder.
+- For `dlssnr` (`passes>=1`), place `dlssnr-helper.exe` / `dlssnr_helper.exe` next to `mpv.exe`, in `%LOCALAPPDATA%\dlssnr\`, or set `DLSSNR_HELPER`; shared memory defaults to `%LOCALAPPDATA%\dlssnr\shm.bin`.
 
 `check()` fails the build if the filters are not registered, if libav*/libplacebo
 leak in as shared libraries, if libmpv exports static-library symbols, or if the
@@ -331,9 +345,15 @@ The anchor is never replaced, so text and edges keep full resolution.
 2. **Dolby Vision reconstruction is experimental.** FEL composition, profile 5
    and dynamic metadata need verification against real sample playback. Use the
    native mpv/libplacebo path when a verified Dolby Vision picture is required.
-3. **1080p48 with VSR is the stress case** (~310–340 dropped frames / 18 s).
+3. **Dolby Vision brightness pumping on fades/dark starts (`hdr-compute-peak=yes`).**
+   If `[HDR]` sets `hdr-compute-peak=yes` unconditionally, `auto_profiles` can
+   re-evaluate `[HDR]` after `[HDR-dynamic-metadata-guard]` and re-enable peak
+   detection on Dolby Vision/HDR10+ (including from a merged `/etc/mpv/mpv.conf`).
+   Make `[HDR]` and `[HDR-dynamic-metadata-guard]` mutually exclusive on
+   Dolby Vision / `scene-max-*` metadata so `hdr-compute-peak=no` sticks.
+4. **1080p48 with VSR is the stress case** (~310–340 dropped frames / 18 s).
    `dlssnr:passes=1` there restores 144 fps.
-4. **The NR answer buffer is allocated per frame** (14.7 MB `cuMemAlloc`, freed
+5. **The NR answer buffer is allocated per frame** (14.7 MB `cuMemAlloc`, freed
    on the VO thread). Within budget, but a persistent buffer is the obvious next
    optimisation.
 

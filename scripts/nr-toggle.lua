@@ -5,11 +5,16 @@ local mp    = require "mp"
 local msg   = require "mp.msg"
 local utils = require "mp.utils"
 
-local HOME   = os.getenv("HOME") or ""
-local STATE  = (os.getenv("XDG_STATE_HOME") or (HOME .. "/.local/state")) .. "/mpv-ai-nr"
-local USERS  = STATE .. "/users"
-local HELPER = HOME .. "/.local/bin/dlssnr-helper"
-local PID    = tostring(utils.getpid())
+local IS_WIN  = package.config:sub(1, 1) == "\\"
+local DIR_SEP = IS_WIN and "\\" or "/"
+local HOME    = IS_WIN
+    and (os.getenv("USERPROFILE") or os.getenv("HOME") or "")
+    or  (os.getenv("HOME") or "")
+local STATE   = IS_WIN
+    and ((os.getenv("LOCALAPPDATA") or (HOME ~= "" and (HOME .. "\\AppData\\Local") or ".")) .. "\\mpv-ai-nr")
+    or  ((os.getenv("XDG_STATE_HOME") or (HOME .. "/.local/state")) .. "/mpv-ai-nr")
+local USERS   = STATE .. DIR_SEP .. "users"
+local PID     = tostring(utils.getpid())
 
 -- Active state
 local nr_on = false
@@ -72,6 +77,47 @@ local function file_exists(path)
     return false
 end
 
+local function resolve_helper_path()
+    local env_h = os.getenv("DLSSNR_HELPER")
+    if env_h and env_h ~= "" then return env_h end
+    if not IS_WIN then
+        return HOME .. "/.local/bin/dlssnr-helper"
+    end
+    local cands = {}
+    if mp.find_config_file then
+        for _, name in ipairs({ "dlssnr-helper.exe", "dlssnr-helper.cmd", "dlssnr_helper.exe" }) do
+            local p = mp.find_config_file(name)
+            if p and p ~= "" then cands[#cands + 1] = p end
+        end
+    end
+    if mp.command_native then
+        for _, name in ipairs({ "~~/dlssnr-helper.exe", "~~/dlssnr-helper.cmd", "~~/dlssnr_helper.exe" }) do
+            local p = mp.command_native({ "expand-path", name })
+            if type(p) == "string" and p ~= "" and p ~= name then cands[#cands + 1] = p end
+        end
+    end
+    local localapp = os.getenv("LOCALAPPDATA")
+    if localapp and localapp ~= "" then
+        cands[#cands + 1] = localapp .. "\\dlssnr\\dlssnr-helper.exe"
+        cands[#cands + 1] = localapp .. "\\dlssnr\\dlssnr-helper.cmd"
+        cands[#cands + 1] = localapp .. "\\dlssnr\\dlssnr_helper.exe"
+    end
+    if HOME ~= "" then
+        cands[#cands + 1] = HOME .. "\\.local\\bin\\dlssnr-helper.exe"
+        cands[#cands + 1] = HOME .. "\\.local\\bin\\dlssnr-helper.cmd"
+        cands[#cands + 1] = HOME .. "\\.local\\bin\\dlssnr_helper.exe"
+    end
+    for _, p in ipairs(cands) do
+        if file_exists(p) then return p end
+    end
+    if localapp and localapp ~= "" then
+        return localapp .. "\\dlssnr\\dlssnr-helper.exe"
+    end
+    return HOME .. "\\.local\\bin\\dlssnr-helper.exe"
+end
+
+local HELPER = resolve_helper_path()
+
 local function write_all(path, text)
     local f = io.open(path, "w")
     if not f then return false end
@@ -82,7 +128,19 @@ end
 
 local function pid_alive(pid)
     local n = tonumber(pid)
-    return n ~= nil and file_exists("/proc/" .. n .. "/stat")
+    if not n then return false end
+    if not IS_WIN then
+        return file_exists("/proc/" .. n .. "/stat")
+    end
+    if not mp.command_native then return false end
+    local res = mp.command_native({
+        name           = "subprocess",
+        args           = { "tasklist", "/FI", "PID eq " .. n, "/FO", "CSV", "/NH" },
+        playback_only  = false,
+        capture_stdout = true,
+        capture_stderr = false,
+    })
+    return res and res.status == 0 and res.stdout and res.stdout:find('"' .. n .. '"', 1, true) ~= nil
 end
 
 local function is_me(pid)
@@ -91,16 +149,18 @@ end
 
 mp.command_native({
     name          = "subprocess",
-    args          = { "mkdir", "-p", USERS },
+    args          = IS_WIN
+        and { "cmd", "/d", "/c", 'if not exist "' .. USERS .. '" mkdir "' .. USERS .. '"' }
+        or  { "mkdir", "-p", USERS },
     playback_only = false,
 })
 
 local function mark_active()
-    write_all(USERS .. "/" .. PID, "")
+    write_all(USERS .. DIR_SEP .. PID, "")
 end
 
 local function unmark_active()
-    os.remove(USERS .. "/" .. PID)
+    os.remove(USERS .. DIR_SEP .. PID)
 end
 
 local function other_users()
@@ -111,7 +171,7 @@ local function other_users()
             if pid_alive(pid) then
                 count = count + 1
             else
-                os.remove(USERS .. "/" .. name)
+                os.remove(USERS .. DIR_SEP .. name)
             end
         end
     end
@@ -127,11 +187,53 @@ local function find_dlssnr()
     return nil
 end
 
+local function is_raw_win_helper()
+    return IS_WIN and HELPER:lower():match("dlssnr_helper%.exe$") ~= nil
+end
+
+local function build_helper_args(verb)
+    if not IS_WIN then
+        return { HELPER, verb }
+    end
+    if is_raw_win_helper() then
+        return { HELPER }
+    end
+    if HELPER:lower():match("%.cmd$") or HELPER:lower():match("%.bat$") then
+        return { "cmd", "/d", "/c", HELPER, verb }
+    end
+    return { HELPER, verb }
+end
+
+local resolve_shm_path
+local helper_shm_ready
+
+local function signal_shm_quit()
+    local path = resolve_shm_path and resolve_shm_path() or nil
+    if not path then return false end
+    local f = io.open(path, "r+b")
+    if not f then return false end
+    f:seek("set", 28)   -- SHM_QUIT offset in vf_dlssnr.c
+    f:write("\1\0\0\0")
+    f:close()
+    return true
+end
+
 local function helper(verb, opts, cb)
     opts = opts or {}
     local capture = opts.capture == true
-    local args = capture
-        and { HELPER, verb }
+    if is_raw_win_helper() then
+        if verb == "status" then
+            local ok = helper_shm_ready and helper_shm_ready() or false
+            if cb then cb(ok, ok and ("shm: " .. (resolve_shm_path() or "") .. "\n") or "") end
+            return
+        elseif verb == "stop" then
+            local ok = signal_shm_quit()
+            if cb then cb(ok, "") end
+            return
+        end
+    end
+    local args = (IS_WIN or capture)
+        and build_helper_args(verb)
         or  { "/bin/sh", "-c", 'exec "$0" "$1" >/dev/null 2>&1', HELPER, verb }
     local t = {
         name           = "subprocess",
@@ -192,13 +294,21 @@ local function read_u32le(s, off1)
     return b1 + b2 * 256 + b3 * 65536 + b4 * 16777216
 end
 
-local function resolve_shm_path()
+resolve_shm_path = function()
     local env_shm = os.getenv("DLSSNR_SHM")
     if env_shm and env_shm ~= "" then
         cached_shm_path = env_shm
         return cached_shm_path
     end
     if cached_shm_path then return cached_shm_path end
+    if IS_WIN then
+        local base = os.getenv("LOCALAPPDATA") or os.getenv("TEMP") or os.getenv("TMP")
+        if base and base ~= "" then
+            cached_shm_path = base .. "\\dlssnr\\shm.bin"
+            return cached_shm_path
+        end
+        return "dlssnr-shm.bin"
+    end
     local uid = os.getenv("UID")
     if not uid or uid == "" then
         local rt = os.getenv("XDG_RUNTIME_DIR") or ""
@@ -223,7 +333,7 @@ local function resolve_shm_path()
     return nil
 end
 
-local function helper_shm_ready()
+helper_shm_ready = function()
     local path = resolve_shm_path()
     if not path then return false end
     local f = io.open(path, "rb")
@@ -633,18 +743,36 @@ mp.register_event("shutdown", function()
     unmark_active()
     if other_users() > 0 then return end
     if in_flight then
-        mp.command_native({
-            name          = "subprocess",
-            args          = {
-                "/bin/sh", "-c",
-                'sleep 2; for f in "$1"/*; do [ -f "$f" ] && [ -r "/proc/${f##*/}/stat" ] && exit 0; done; exec "$0" stop >/dev/null 2>&1',
-                HELPER, USERS,
-            },
-            playback_only = false,
-            detach        = true,
-            capture_stdout = false,
-            capture_stderr = false,
-        })
+        if IS_WIN then
+            if is_raw_win_helper() then
+                signal_shm_quit()
+            else
+                mp.command_native({
+                    name          = "subprocess",
+                    args          = {
+                        "cmd", "/d", "/c",
+                        'ping -n 3 127.0.0.1 >nul && "' .. HELPER .. '" stop >nul 2>&1',
+                    },
+                    playback_only  = false,
+                    detach         = true,
+                    capture_stdout = false,
+                    capture_stderr = false,
+                })
+            end
+        else
+            mp.command_native({
+                name          = "subprocess",
+                args          = {
+                    "/bin/sh", "-c",
+                    'sleep 2; for f in "$1"/*; do [ -f "$f" ] && [ -r "/proc/${f##*/}/stat" ] && exit 0; done; exec "$0" stop >/dev/null 2>&1',
+                    HELPER, USERS,
+                },
+                playback_only  = false,
+                detach         = true,
+                capture_stdout = false,
+                capture_stderr = false,
+            })
+        end
     else
         helper("stop", { detach = true })
     end

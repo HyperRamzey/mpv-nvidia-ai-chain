@@ -1,0 +1,11 @@
+# The Windows job checks out on windows-latest and runs build-win.sh under
+# MSYS2 bash; a CRLF shebang or a CRLF PKGBUILD breaks it. Mark the files the
+# Windows build consumes explicitly, and give cmd.exe a CRLF launcher.
+PKGBUILD    text eol=lf
+*.sh        text eol=lf
+*.lua       text eol=lf
+*.patch     text eol=lf
+*.py        text eol=lf
+*.conf      text eol=lf
+*.glsl      text eol=lf
+*.cmd       text eol=crlf
