@@ -24,15 +24,15 @@ traps.
 | NR helper | `~/.local/bin/dlssnr-helper` — **must be running** for `dlssnr` |
 | Old player backup | `~/ai-video/build/backup-mpv-dovi-git/` (binary + libmpv + headers) |
 | CRT beam simulator | `~/.config/mpv/scripts/beam-sim.lua` + `~/.config/mpv/shaders/crt-beam-sim.glsl`, `Ctrl+Alt+b` |
-| Patch (22 files, 8581 lines) | `~/ai-video/build/arch/vfx-filters.patch`, sha256 `8e487d9f…b7a2` |
+| Patch (24 files, 10372 lines) | `~/ai-video/build/arch/vfx-filters.patch`, sha256 `53dba2c4…2ed0` |
 
-Pins: mpv `7f505de186ddcaeff6dabf48db79c9b8f8adc309`, libplacebo
-`89b04663135b7ee309ef58d1f8997550e98fd9bf` (PL_API_VER 399, libdovi), FFmpeg static
+Pins: mpv `6a981983120a7008d206bfd754837749ab8ea128`, libplacebo
+`01097db3b288b49405903a0ab7d1e56d349d10ea` (PL_API_VER 403, libdovi), FFmpeg static
 9.1, nv-codec-headers, nasm 2.16.03.
 
-`/usr/bin/mpv --version` → `v0.42.0-200-g7f505de18-dirty`, `libplacebo v7.399.0`,
+`/usr/bin/mpv --version` → `v0.42.0-239-g6a9819831-dirty`, `libplacebo v7.403.0`,
 `FFmpeg version: 9.1`. DoVi FEL option still present (`--vf=format=help` lists
-`enhancement-layer`). The patch applies cleanly to a pristine `7f505de186`
+`enhancement-layer`). The patch applies cleanly to a pristine `6a981983`
 (`patch -Np1 --dry-run`, 0 rejects).
 
 ## 2. How to use

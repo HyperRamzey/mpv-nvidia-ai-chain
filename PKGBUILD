@@ -27,7 +27,7 @@
 # libnvrtc.so.13 from the 'cuda' package (auto-detected into depends below).
 
 pkgname=mpv-dovi-vfx-git
-pkgver=0.42.0_200_g7f505de186
+pkgver=0.42.0_239_g6a98198312
 pkgrel=11
 pkgdesc='mpv with Dolby Vision P7 FEL, NVIDIA VSR / TrueHDR / VFG filters (static libplacebo + FFmpeg)'
 arch=('x86_64')
@@ -115,15 +115,15 @@ install=mpv.install
 
 _ffmpegver=9.1
 _nasmver=2.16.03
-_mpvcommit=7f505de186ddcaeff6dabf48db79c9b8f8adc309
-_lpcommit=89b04663135b7ee309ef58d1f8997550e98fd9bf
+_mpvcommit=6a981983120a7008d206bfd754837749ab8ea128
+_lpcommit=01097db3b288b49405903a0ab7d1e56d349d10ea
 # Also pinned: these three are compiled into the same binary as the pinned mpv
 # and libplacebo, so a floating HEAD made "verified against this tree" expire
 # on the next fetch. The SHAs are the ones the last full build (and every
 # measurement in docs/) used.
 _nvcodecheaders=f2053071ea93137255b6dcf42e9b4c9e0965a44e
-_gladcommit=0a7cf1af9e25e02821587bd4095807fc90b6426a
-_fastfloatcommit=8ec59686a1430867ba609c2777ca15143dd81003
+_gladcommit=73db193f853e2ee079bf3ca8a64aa2eaf6459043
+_fastfloatcommit=97b54ca9e75f5303507699d27c6b4f4efe4641a1
 # libplacebo asks for VK_VERSION_1_4 in vulkan_core.h. Arch's headers have
 # it; Ubuntu 24.04 ships Vulkan 1.3 headers, so the bundled submodule (the
 # commit libplacebo records) is used everywhere for a deterministic build.
@@ -151,7 +151,7 @@ sha256sums=(
   'SKIP'
   'SKIP'
   'bb6d997763d18e9ea71de7f2277d4c9b65928e72b130b52b6dbfa64d99f7edbf'
-  '2e9d755b7114f4dac6e8ff2e864bc121d0eaf71036592fc5b2af171a375ad4e6'
+  '53dba2c480bb3b7d28b7832df3d02a2a66e037f80cf6f4934c8d7afbcb152ed0'
 )
 
 pkgver() {

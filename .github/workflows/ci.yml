@@ -16,7 +16,7 @@ permissions:
   contents: read
 
 env:
-  MPV_COMMIT: 7f505de186ddcaeff6dabf48db79c9b8f8adc309
+  MPV_COMMIT: 6a981983120a7008d206bfd754837749ab8ea128
 
 jobs:
   validate:

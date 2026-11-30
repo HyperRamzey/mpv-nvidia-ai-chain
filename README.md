@@ -31,7 +31,7 @@ filter and not a Vulkan layer.
 
 | Path | What |
 | --- | --- |
-| `vfx-filters.patch` | NVIDIA filters and experimental Dolby Vision reconstruction, based on mpv `7f505de186` |
+| `vfx-filters.patch` | NVIDIA filters and experimental Dolby Vision reconstruction, based on mpv `6a981983` |
 | `PKGBUILD`, `mpv.install`, `find-deps.py` | Arch package that builds mpv + static libplacebo + static FFmpeg + the filters |
 | `packaging/` | Debian/Ubuntu builder (sources the PKGBUILD) and the system-wide `mpv-ai` wrapper |
 | `ai.conf` | Three resolution-based auto profiles + `[ai]` |
@@ -86,7 +86,7 @@ The patch applies to the pinned mpv commit with zero rejects:
 
 ```sh
 git clone https://github.com/mpv-player/mpv && cd mpv
-git checkout 7f505de186ddcaeff6dabf48db79c9b8f8adc309
+git checkout 6a981983120a7008d206bfd754837749ab8ea128
 patch -Np1 --dry-run -i ../vfx-filters.patch
 ```
 

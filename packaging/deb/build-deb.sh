@@ -2,7 +2,7 @@
 # =============================================================================
 # build-deb.sh — build the Debian/Ubuntu package for mpv-dovi-vfx.
 #
-# Ubuntu has neither the pinned libplacebo (PL_API_VER 399, DoVi FEL) nor a
+# Ubuntu has neither the pinned libplacebo (PL_API_VER 403, DoVi FEL) nor a
 # libdovi package, so this reuses the PKGBUILD's prepare()/build()/check() on
 # Ubuntu 24.04 and stages the result as a .deb:
 #
@@ -399,7 +399,7 @@ Conflicts: mpv, libmpv2
 Replaces: mpv, libmpv2
 Description: mpv with Dolby Vision P7 FEL and NVIDIA VFX filters
  mpv built from a pinned upstream commit with static libplacebo
- (PL_API_VER 399, libdovi) and static FFmpeg ${_ffmpegver}, plus NVIDIA
+ (PL_API_VER 403, libdovi) and static FFmpeg ${_ffmpegver}, plus NVIDIA
  VSR, TrueHDR, VFG and DLSS neural-rendering video filters.
  .
  Dolby Vision profile 7 FEL is decoded with the enhancement layer and

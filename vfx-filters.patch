@@ -104,10 +104,10 @@ index f2c31ef66b..5c61c138bf 100644
  extern const struct mp_user_filter_entry vf_sub;
  extern const struct mp_user_filter_entry vf_vapoursynth;
 diff --git a/meson.build b/meson.build
-index 90b261d8d5..ea9fa15667 100644
+index 656d156d0a..09699ce6ea 100644
 --- a/meson.build
 +++ b/meson.build
-@@ -420,6 +420,69 @@ if get_option('fuzzers')
+@@ -421,6 +421,69 @@ if get_option('fuzzers')
      link_flags += ['-fsanitize=address,undefined,fuzzer', '-fno-omit-frame-pointer']
  endif
  
