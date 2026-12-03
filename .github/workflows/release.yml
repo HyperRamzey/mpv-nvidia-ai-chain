@@ -458,12 +458,16 @@ jobs:
         with:
           msystem: UCRT64
           update: false
+          # libplacebo's tools/glsl_preproc imports jinja2 while generating the
+          # shader sources, so the MinGW Python needs it at configure/build time.
           install: >-
             git curl unzip base-devel
             mingw-w64-ucrt-x86_64-toolchain
             mingw-w64-ucrt-x86_64-meson
             mingw-w64-ucrt-x86_64-ninja
             mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-python-jinja
+            mingw-w64-ucrt-x86_64-python-markupsafe
             mingw-w64-ucrt-x86_64-nasm
             mingw-w64-ucrt-x86_64-vulkan-loader
             mingw-w64-ucrt-x86_64-shaderc
