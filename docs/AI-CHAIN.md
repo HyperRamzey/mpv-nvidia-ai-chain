@@ -35,7 +35,7 @@ Pins: mpv `6a981983120a7008d206bfd754837749ab8ea128`, libplacebo
 `enhancement-layer`). The patch applies cleanly to a pristine `6a981983`
 (`patch -Np1 --dry-run`, 0 rejects).
 
-r13 also carries the experimental Win32 build: `packaging/win/build-win.sh`
+From r13 on, the package also carries the experimental Win32 build: `packaging/win/build-win.sh`
 (MSYS2 UCRT64) plus Win32 paths in the filter patch (`LoadLibraryExW` VFX
 loader, `CreateProcessW` helper spawn, mpv `osdep/io.h` open/mmap/fstat
 wrappers). Linux output is unchanged; the Windows zip is built by CI and has
