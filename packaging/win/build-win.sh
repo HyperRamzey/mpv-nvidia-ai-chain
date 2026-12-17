@@ -239,6 +239,7 @@ pl_api=$(sed -n 's/^#define PL_API_VER \([0-9]*\)$/\1/p' "$prefix/include/libpla
 grep -q '^#define PL_HAVE_LIBDOVI 1$' "$prefix/include/libplacebo/config.h" \
     || error "libplacebo built without libdovi"
 
+# shellcheck disable=SC2154
 msg "Building FFmpeg (static, ${_ffmpegver} @ ${_ffmpegcommit:0:8})"
 (
     cd "$srcdir/FFmpeg"
