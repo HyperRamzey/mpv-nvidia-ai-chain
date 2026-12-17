@@ -26,14 +26,15 @@ traps.
 | CRT beam simulator | `~/.config/mpv/scripts/beam-sim.lua` + `~/.config/mpv/shaders/crt-beam-sim.glsl`, `Ctrl+Alt+b` |
 | Patch (24 files, 10881 lines) | `~/ai-video/build/arch/vfx-filters.patch`, sha256 `c6798141…97a8` |
 
-Pins: mpv `6a981983120a7008d206bfd754837749ab8ea128`, libplacebo
-`01097db3b288b49405903a0ab7d1e56d349d10ea` (PL_API_VER 403, libdovi), FFmpeg static
-9.1, nv-codec-headers, nasm 2.16.03.
+Pins: mpv `af46702b0501c33c3affee36bd0b2ea871528b83`, libplacebo
+`4cae5a1bdc32084b4757eca9906433d56f3aa3d4` (PL_API_VER 420, libdovi), FFmpeg static
+master `e920010456cc440917ca9986d209daab00144f72` (9.1.git), nv-codec-headers
+`f2053071ea93137255b6dcf42e9b4c9e0965a44e`, nasm 3.02.
 
-`/usr/bin/mpv --version` → `v0.42.0-239-g6a9819831-dirty`, `libplacebo v7.403.0`,
-`FFmpeg version: 9.1`. DoVi FEL option still present (`--vf=format=help` lists
-`enhancement-layer`). The patch applies cleanly to a pristine `6a981983`
-(`patch -Np1 --dry-run`, 0 rejects).
+`/usr/bin/mpv --version` → `v0.42.0-289-gaf46702b0-dirty`, `libplacebo v7.420.0`,
+`FFmpeg version: N-130121-ge920010456`. DoVi FEL option still present
+(`--vf=format=help` lists `enhancement-layer`). The patch applies cleanly to a
+pristine `af46702b` (`patch -Np1 --dry-run`, 0 rejects).
 
 From r13 on, the package also carries the experimental Win32 build: `packaging/win/build-win.sh`
 (MSYS2 UCRT64) plus Win32 paths in the filter patch (`LoadLibraryExW` VFX

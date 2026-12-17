@@ -90,7 +90,7 @@ of this repository and each keeps its own license:
 | --- | --- |
 | mpv (`mpv-player/mpv`) | GPLv2+ by default; LGPLv2.1+ only with `-Dgpl=false` |
 | libplacebo | LGPLv2.1+ |
-| FFmpeg 9.1 (built without `--enable-gpl`) | LGPLv2.1+ |
+| FFmpeg (git master, built without `--enable-gpl`) | LGPLv2.1+ |
 | nasm | BSD-2-Clause |
 | nv-codec-headers | MIT |
 | glad | MIT |

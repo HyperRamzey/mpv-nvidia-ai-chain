@@ -27,7 +27,7 @@
 # libnvrtc.so.13 from the 'cuda' package (auto-detected into depends below).
 
 pkgname=mpv-dovi-vfx-git
-pkgver=0.42.0_239_g6a98198312
+pkgver=0.42.0_289_gaf46702b05
 pkgrel=14
 pkgdesc='mpv with Dolby Vision P7 FEL, NVIDIA VSR / TrueHDR / VFG filters (static libplacebo + FFmpeg)'
 arch=('x86_64')
@@ -113,10 +113,11 @@ replaces=('mpv-dovi-git')
 options=('!emptydirs' '!lto')
 install=mpv.install
 
-_ffmpegver=9.1
-_nasmver=2.16.03
-_mpvcommit=6a981983120a7008d206bfd754837749ab8ea128
-_lpcommit=01097db3b288b49405903a0ab7d1e56d349d10ea
+_ffmpegver=9.1.git
+_ffmpegcommit=e920010456cc440917ca9986d209daab00144f72
+_nasmver=3.02
+_mpvcommit=af46702b0501c33c3affee36bd0b2ea871528b83
+_lpcommit=4cae5a1bdc32084b4757eca9906433d56f3aa3d4
 # Also pinned: these three are compiled into the same binary as the pinned mpv
 # and libplacebo, so a floating HEAD made "verified against this tree" expire
 # on the next fetch. The SHAs are the ones the last full build (and every
@@ -132,7 +133,7 @@ _vkheaderscommit=74d8a6cb930c68ef617b202c3ff3c59d919e086b
 source=(
   "git+https://github.com/mpv-player/mpv#commit=${_mpvcommit}"
   "git+https://code.videolan.org/videolan/libplacebo#commit=${_lpcommit}"
-  "https://ffmpeg.org/releases/ffmpeg-${_ffmpegver}.tar.xz"
+  "git+https://github.com/FFmpeg/FFmpeg#commit=${_ffmpegcommit}"
   "https://www.nasm.us/pub/nasm/releasebuilds/${_nasmver}/nasm-${_nasmver}.tar.xz"
   "git+https://github.com/FFmpeg/nv-codec-headers#commit=${_nvcodecheaders}"
   "git+https://github.com/Dav1dde/glad#commit=${_gladcommit}"
@@ -144,8 +145,8 @@ source=(
 sha256sums=(
   'SKIP'
   'SKIP'
-  '1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433'
-  '1412a1c760bbd05db026b6c0d1657affd6631cd0a63cddb6f73cc6d4aa616148'
+  'SKIP'
+  '87336eba53b4acfe917424ab5d500d2b0054d9f5148d35c2273ccf2cfb712f0d'
   'SKIP'
   'SKIP'
   'SKIP'
@@ -365,8 +366,8 @@ EOF
     || { error "libplacebo built without libdovi"; return 1; }
   msg "libplacebo PL_API_VER=$pl_api (FEL: yes)"
 
-  msg "Building FFmpeg (static, ${_ffmpegver})"
-  cd "$srcdir/ffmpeg-${_ffmpegver}"
+  msg "Building FFmpeg (static, ${_ffmpegver} @ ${_ffmpegcommit:0:8})"
+  cd "$srcdir/FFmpeg"
   # -fno-lto is required: libswscale/x86/rgb2rgb.c defines constants that are
   # only referenced from inline asm constraints.  With makepkg's -flto=auto the
   # LTO partitioner drops them and the final mpv link fails on mul15_hi/mask24*.

@@ -37,7 +37,7 @@ concurrency:
 
 env:
   # Pinned upstream commit the patch was written against (also in PKGBUILD).
-  MPV_COMMIT: 6a981983120a7008d206bfd754837749ab8ea128
+  MPV_COMMIT: af46702b0501c33c3affee36bd0b2ea871528b83
 
 jobs:
   # --------------------------------------------------------------------------
@@ -238,7 +238,7 @@ jobs:
           | --- | --- |
           | mpv | \`${_mpvcommit}\` |
           | libplacebo | \`${_lpcommit}\` (static, libdovi) |
-          | FFmpeg | ${_ffmpegver}, static |
+          | FFmpeg | \`${_ffmpegcommit}\` (${_ffmpegver}, static) |
           | VFX patch | \`$(sha256sum vfx-filters.patch | cut -d' ' -f1)\` |
 
           ### Install

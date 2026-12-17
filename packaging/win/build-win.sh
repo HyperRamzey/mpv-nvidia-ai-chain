@@ -134,19 +134,6 @@ export CXXFLAGS="${CXXFLAGS:-$CFLAGS}"
 # shellcheck source=../../PKGBUILD
 source "$root/PKGBUILD"
 
-sha_for() {
-    local target=$1 i
-    # shellcheck disable=SC2154
-    for ((i = 0; i < ${#source[@]}; i++)); do
-        if [[ "${source[i]}" == *"$target"* ]]; then
-            # shellcheck disable=SC2154
-            printf '%s\n' "${sha256sums[i]}"
-            return 0
-        fi
-    done
-    error "no sha256 entry in PKGBUILD for $target"
-}
-
 clone_pinned() {
     local url=$1 commit=$2 dir=$3
     if [ -d "$dir/.git" ]; then
@@ -173,16 +160,7 @@ clone_pinned "https://github.com/fastfloat/fast_float.git" "$_fastfloatcommit" "
 clone_pinned "https://github.com/KhronosGroup/Vulkan-Headers.git" "$_vkheaderscommit" "$srcdir/Vulkan-Headers"
 
 # shellcheck disable=SC2154
-ffmpeg_tar="$srcdir/ffmpeg-${_ffmpegver}.tar.xz"
-if [ ! -f "$ffmpeg_tar" ]; then
-    msg "Downloading FFmpeg ${_ffmpegver}"
-    curl -fL --retry 3 -o "$ffmpeg_tar" \
-        "https://ffmpeg.org/releases/ffmpeg-${_ffmpegver}.tar.xz"
-    printf '%s  %s\n' "$(sha_for "ffmpeg-")" "$ffmpeg_tar" | sha256sum -c -
-fi
-if [ ! -d "$srcdir/ffmpeg-${_ffmpegver}" ]; then
-    tar -xf "$ffmpeg_tar" -C "$srcdir"
-fi
+clone_pinned "https://github.com/FFmpeg/FFmpeg.git" "$_ffmpegcommit" "$srcdir/FFmpeg"
 
 # ---------------------------------------------------------------------------
 # Prepare mpv + libplacebo submodules
@@ -261,9 +239,9 @@ pl_api=$(sed -n 's/^#define PL_API_VER \([0-9]*\)$/\1/p' "$prefix/include/libpla
 grep -q '^#define PL_HAVE_LIBDOVI 1$' "$prefix/include/libplacebo/config.h" \
     || error "libplacebo built without libdovi"
 
-msg "Building FFmpeg (static, ${_ffmpegver})"
+msg "Building FFmpeg (static, ${_ffmpegver} @ ${_ffmpegcommit:0:8})"
 (
-    cd "$srcdir/ffmpeg-${_ffmpegver}"
+    cd "$srcdir/FFmpeg"
     ./configure \
         --prefix="$prefix" \
         --disable-shared \
