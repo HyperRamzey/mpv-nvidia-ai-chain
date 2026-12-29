@@ -26,15 +26,22 @@ local function missing(haystack, needle, label)
         string.format("%s: %q must not contain %q", label, tostring(haystack), needle))
 end
 
-local function new_player(initial)
+local function new_player(initial, opts)
+    opts = opts or {}
     local player = {
         props = {},
+        native = {},
         calls = {},
         observed = {},
         events = {},
         bindings = {},
+        binding_keys = {},
         messages = {},
         timers = {},
+        timeouts = {},
+        vf_native_reads = 0,
+        overlay_updates = 0,
+        overlay_removes = 0,
         osd = nil,
     }
     for k, v in pairs(initial or {}) do player.props[k] = v end
@@ -51,7 +58,10 @@ local function new_player(initial)
         return v
     end
     function mp.get_property_native(name, default)
-        if player.native and player.native[name] ~= nil then
+        if name == "vf" then
+            player.vf_native_reads = player.vf_native_reads + 1
+        end
+        if player.native[name] ~= nil then
             return player.native[name]
         end
         return default
@@ -59,6 +69,10 @@ local function new_player(initial)
     function mp.set_property(name, value)
         player.props[name] = value
         player.calls[#player.calls + 1] = { "set", name, value }
+    end
+    function mp.set_property_native(name, value)
+        player.native[name] = value
+        player.calls[#player.calls + 1] = { "set-native", name, value }
     end
     function mp.commandv(...)
         local args = { ... }
@@ -73,7 +87,7 @@ local function new_player(initial)
             end
             if op == "append" then list[#list + 1] = path end
             player.props["glsl-shaders"] = table.concat(list, sep)
-            if player.native and type(player.native["glsl-shaders"]) == "table" then
+            if type(player.native["glsl-shaders"]) == "table" then
                 player.native["glsl-shaders"] = list
             end
         end
@@ -81,6 +95,14 @@ local function new_player(initial)
     function mp.osd_message(text, secs)
         player.osd = text
         player.osd_secs = secs
+    end
+    if opts.with_overlay then
+        function mp.create_osd_overlay(_)
+            local ov = { data = "" }
+            function ov:update() player.overlay_updates = player.overlay_updates + 1 end
+            function ov:remove() player.overlay_removes = player.overlay_removes + 1 end
+            return ov
+        end
     end
     function mp.observe_property(name, _, callback)
         player.observed[name] = callback
@@ -107,12 +129,22 @@ local function new_player(initial)
         player.timers[#player.timers + 1] = { timer = timer, callback = callback }
         return timer
     end
-    function mp.add_timeout(_, _) return { kill = function() end } end
+    function mp.add_timeout(sec, callback)
+        local t = {
+            sec = sec,
+            killed = false,
+            callback = callback,
+            kill = function(self) self.killed = true end,
+        }
+        player.timeouts[#player.timeouts + 1] = t
+        return t
+    end
     function mp.register_event(name, callback)
         player.events[name] = callback
     end
-    function mp.add_key_binding(_, name, callback)
+    function mp.add_key_binding(key, name, callback)
         player.bindings[name] = callback
+        player.binding_keys[name] = key
     end
     function mp.register_script_message(name, callback)
         player.messages[name] = callback
@@ -165,30 +197,83 @@ local function sdr(refresh, fps, extra)
     return props
 end
 
--- 1. Lazy lifecycle (DEAD-L3-08): 0 observers & 0 timers when OFF
+-- 1. Zero-idle lifecycle (BUG-W2-02) + no 240 Hz MP_EVENT_TICK drop observers + user-data/ai/beam
 do
     local player = new_player(sdr(240, 24))
     equal(#player.timers, 0, "lazy: no periodic timers created when beam is OFF")
     equal(next(player.observed), nil, "lazy: no property observers attached when beam is OFF")
+    equal(player.native["user-data/ai/loaded"], true, "user-data/ai/loaded published at init")
+    local beam_ud = player.native["user-data/ai/beam"]
+    assert(type(beam_ud) == "table", "user-data/ai/beam table published at init")
+    equal(beam_ud["on"], false, "user-data/ai/beam/on initially false")
+    for k in pairs(beam_ud) do
+        assert(not k:find("_", 1, true), "user-data/ai/beam key must not contain underscore: " .. k)
+    end
 
     player.api.enable()
-    assert(#player.timers >= 1 and not player.timers[1].timer.killed, "lazy: autotune timer starts on enable")
-    assert(player.observed["display-fps"] ~= nil, "lazy: observers attach on enable")
+    equal(#player.timers, 1, "active: single 10 Hz poll timer started on enable")
+    near(player.timers[1].timer.sec, 0.10, "active: poll timer period is 0.1s (10 Hz)")
+    assert(not player.timers[1].timer.killed, "active: poll timer running")
+    assert(player.observed["display-fps"] ~= nil, "active: display-fps observer attached")
+    assert(player.observed["vf"] ~= nil, "active: event-driven vf observer attached")
+    equal(player.observed["vo-delayed-frame-count"], nil,
+          "BUG-W2-02: vo-delayed-frame-count must NOT be observed on MP_EVENT_TICK")
+    equal(player.observed["frame-drop-count"], nil,
+          "BUG-W2-02: frame-drop-count must NOT be observed on MP_EVENT_TICK")
+    equal(player.observed["video-params/gamma"], nil,
+          "dead video-params/gamma observer must NOT be registered")
+    equal(player.native["user-data/ai/beam"]["on"], true, "user-data/ai/beam/on true after enable")
 
     player.api.disable()
-    assert(player.timers[1].timer.killed, "lazy: autotune timer killed on disable")
-    equal(next(player.observed), nil, "lazy: observers detached on disable")
+    assert(player.timers[1].timer.killed, "active: poll timer killed on disable")
+    equal(next(player.observed), nil, "active: all observers detached on disable")
+    equal(player.native["user-data/ai/beam"]["on"], false, "user-data/ai/beam/on false after disable")
 end
 
--- 2. MPRT math matching crt-beam-sim.glsl (BUG-L3-01)
+-- 2. Event-driven vf cache (0 get_property_native("vf") reads during steady autotune)
+--    + coalesced on_video_change microtasks + dirty-checked overlay:update()
+do
+    local player = new_player(sdr(240, 24, {
+        ["vf"] = "@hwup:hwup,@vfg:vfg:fps=auto",
+        ["estimated-display-fps"] = 240,
+        ["estimated-vf-fps"] = 80,
+        ["pause"] = false,
+    }), { with_overlay = true })
+    player.api.enable()
+    local reads_after_enable = player.vf_native_reads
+    for _ = 1, 20 do
+        player.now = player.now + 0.1
+        player.timers[1].callback()
+    end
+    equal(player.vf_native_reads, reads_after_enable,
+          "event-driven vf cache: zero mp.get_property_native('vf') calls during 20 poll ticks")
+
+    -- Coalesce burst of 5 property notifications into 1 single timeout(0)
+    local t_before = #player.timeouts
+    player.observed["display-fps"]("display-fps", 240)
+    player.observed["video-target-params/gamma"]("video-target-params/gamma", "pq")
+    player.observed["video-target-params/max-luma"]("video-target-params/max-luma", 1000)
+    player.observed["video-out-params/gamma"]("video-out-params/gamma", "pq")
+    player.observed["video-out-params/colorlevels"]("video-out-params/colorlevels", "full")
+    equal(#player.timeouts, t_before + 1, "coalescing: 5 burst notifications schedule only 1 microtask")
+    player.timeouts[#player.timeouts].callback()
+
+    -- Dirty-checked overlay:update() skips redundant update on identical text
+    local upd_before = player.overlay_updates
+    player.bindings["beam-status"]()
+    local upd_first = player.overlay_updates
+    assert(upd_first == upd_before + 1, "overlay updates on first status card")
+    player.bindings["beam-status"]()
+    equal(player.overlay_updates, upd_first, "overlay dirty-check skips redundant identical update")
+end
+
+-- 3. MPRT math matching crt-beam-sim.glsl
 do
     local api = new_player().api
     near(api.mprt({ subframes = 4, transfer = "sdr" }, 1.0, 4), 4.0, "mprt SDR white")
     near(api.mprt({ subframes = 4, transfer = "sdr" }, 0.216, 4), 0.864, "mprt SDR mid")
-    -- PQ 350 nits on 700-nit display (mc = 0.5) MUST have MPRT < k (not 4.0!)
     local pq_mid = api.mprt({ subframes = 4, transfer = "pq", peak_nits = 700, beam_headroom = 1.0 }, 0.5, 4)
     assert(pq_mid < 3.2 and pq_mid > 2.5, "mprt PQ 350 nits compresses below full sweep: " .. tostring(pq_mid))
-    -- ST.2084 10,000-nit ceiling clamp: peak=4000, headroom=4 -> effective max_flash=2.5
     near(api.headroom_of({ transfer = "pq", peak_nits = 4000, beam_headroom = 4.0 }), 2.5,
          "headroom: PQ clamps max_flash at 10000 / peak_nits")
     near(api.headroom_of({ transfer = "sdr", gain_vs_blur = 0.5 }), 0.5, "headroom SDR gain 0.5")
@@ -202,7 +287,7 @@ do
     near(api.strength_for(165), 0.5, "strength 165 Hz k=2")
 end
 
--- 3. Transfer detection: scRGB, HLG, SDR gamma auto-detect, TrueHDR peak fallback, levels_limited (BUG-L3-03)
+-- 4. Transfer detection: scRGB, HLG, SDR gamma auto-detect, TrueHDR peak fallback, levels_limited
 do
     local player = new_player(sdr(165, 24, {
         ["video-target-params/gamma"] = "scrgb",
@@ -219,7 +304,6 @@ do
     equal(tr, "hlg", "detect_output: HLG detected")
     equal(lim, 1, "detect_output: limited TV range detected")
 
-    -- TrueHDR fallback when target max-luma is 10000 and target-peak is 0
     player.props["video-target-params/gamma"] = "pq"
     player.props["video-target-params/max-luma"] = 10000
     player.props["target-peak"] = 0
@@ -228,7 +312,6 @@ do
     equal(tr, "pq", "detect_output: PQ TrueHDR fallback")
     equal(peak, 650, "detect_output: uses video-out-params/max-luma when target-peak=0 and target>=9900")
 
-    -- SDR gamma auto-detection (bt.1886 -> 2.4)
     player.props["video-target-params/gamma"] = "bt.1886"
     player.props["video-target-params/colorlevels"] = "full"
     local tr_s, _, g_s, lim_s = player.api.detect_output()
@@ -236,7 +319,6 @@ do
     near(g_s, 2.4, "detect_output: bt.1886 auto-detects gamma 2.4")
     equal(lim_s, 0, "detect_output: full range")
 
-    -- User pre-configured crt-beam-sim/gamma=2.0 must NOT be clobbered on enable
     local p2 = new_player(sdr(240, 24, {
         ["video-target-params/gamma"] = "bt.1886",
         ["glsl-shader-opts"] = "crt-beam-sim/gamma=2.000,other/x=1",
@@ -250,7 +332,7 @@ do
     equal(p2.api.state.gamma_auto, true, "beam gamma auto re-enables detection")
 end
 
--- 4. BUG-L3-05: retarget_vfg captures saved.vfg_out_fps even after vfg-off -> retarget
+-- 5. retarget_vfg captures saved.vfg_out_fps even after vfg-off -> retarget
 do
     local player = new_player(sdr(165, 24, {
         ["vf"] = "@hwup:hwup,@vfg:vfg:fps=auto:max-fps=165",
@@ -263,10 +345,10 @@ do
     equal(player.count("vf-command", "vfg", "out-fps", "82.5"), 2, "retarget after vfg-off")
     api.disable()
     equal(player.count("vf-command", "vfg", "out-fps", "0"), 1,
-        "BUG-L3-05: disable restores out-fps 0 even after vfg-off -> retarget")
+        "disable restores out-fps 0 even after vfg-off -> retarget")
 end
 
--- 5. BUG-L3-06: Playlist-safe restore & selective glsl-shader-opts stripping
+-- 6. Playlist-safe restore & selective glsl-shader-opts stripping
 do
     local player = new_player(sdr(240, 24, {
         ["hdr-compute-peak"] = "yes",
@@ -276,46 +358,76 @@ do
     local api = player.api
     api.enable()
     equal(player.props["hdr-compute-peak"], "no", "enable disables hdr-compute-peak")
-    equal(player.props["temporal-dither"], "yes", "SOTA-L3-04: enables temporal-dither on OLED")
+    equal(player.props["temporal-dither"], "yes", "enables temporal-dither on OLED")
 
-    -- Simulate live edit to another shader while Beam is ON
     player.props["glsl-shader-opts"] = player.props["glsl-shader-opts"] .. ",live_shader/k=9"
 
-    -- Advance playlist to Dolby Vision file where auto-profile sets hdr-compute-peak=no
     player.events["file-loaded"]()
     player.props["hdr-compute-peak"] = "no"
     player.props["blend-subtitles"] = "no"
 
     api.disable()
     equal(player.props["hdr-compute-peak"], "no",
-        "BUG-L3-06: disabling on next playlist file must NOT restore prior file's hdr-compute-peak=yes")
-    equal(player.props["temporal-dither"], "no", "SOTA-L3-04: temporal-dither restored on disable")
-    contains(opts_of(player), "other/a=1", "BUG-L3-06: prior other shader kept")
-    contains(opts_of(player), "live_shader/k=9", "BUG-L3-06: live edit to other shader preserved")
-    missing(opts_of(player), "crt-beam-sim/", "BUG-L3-06: all crt-beam-sim/* keys stripped")
+        "disabling on next playlist file must NOT restore prior file's hdr-compute-peak=yes")
+    equal(player.props["temporal-dither"], "no", "temporal-dither restored on disable")
+    contains(opts_of(player), "other/a=1", "prior other shader kept")
+    contains(opts_of(player), "live_shader/k=9", "live edit to other shader preserved")
+    missing(opts_of(player), "crt-beam-sim/", "all crt-beam-sim/* keys stripped")
 end
 
--- 6. New keybindings + DIRECTIONS order (top2bottom first)
+-- 7. Lane K1 keybindings, menu commands & reactive user-data/ai/beam updates
 do
     local player = new_player(sdr(240, 24))
     local api = player.api
     api.enable()
     equal(api.state.scan_direction, "top2bottom", "default direction is top2bottom")
+    equal(player.binding_keys["beam-toggle"], "Ctrl+Alt+b", "default key registered on beam-toggle")
+    equal(player.binding_keys["beam-reset-auto"], "Ctrl+Alt+r", "default key registered on beam-reset-auto")
+    equal(player.binding_keys["beam-gain-auto"], "Ctrl+Alt+3", "default key registered on beam-gain-auto")
+    equal(player.binding_keys["beam-subframes-auto"], "Ctrl+Alt+4", "default key registered on beam-subframes-auto")
+    equal(player.binding_keys["beam-anti-retention-toggle"], "Ctrl+Alt+Shift+v", "default key on anti-retention")
+
     player.bindings["beam-direction-cycle"]()
     equal(api.state.scan_direction, "bottom2top", "direction cycles top2bottom -> bottom2top")
+    equal(player.native["user-data/ai/beam"]["direction"], "bottom2top", "user-data/ai/beam/direction synced")
+
     player.bindings["beam-headroom-up"]()
     near(api.state.beam_headroom, 1.25, "beam-headroom-up steps +0.25")
+    equal(player.native["user-data/ai/beam"]["headroom-x100"], 125, "user-data/ai/beam/headroom-x100 synced")
     player.bindings["beam-headroom-down"]()
     near(api.state.beam_headroom, 1.0, "beam-headroom-down steps -0.25")
+
     player.bindings["beam-strength-up"]()
-    near(api.state.strength, 1 / 3 + 0.10, "beam-strength-up steps +0.10", 1e-4)
+    near(api.state.strength, 1 / 3 + 0.05, "beam-strength-up steps +0.05", 1e-4)
+    equal(player.native["user-data/ai/beam"]["strength-auto"], false, "strength-auto false after manual step")
+
+    player.bindings["beam-gain-down"]()
+    equal(player.native["user-data/ai/beam"]["gain-auto"], false, "gain-auto false after manual step")
+    player.bindings["beam-gain-auto"]()
+    equal(player.native["user-data/ai/beam"]["gain-auto"], true, "beam-gain-auto restores auto")
+    near(api.state.gain_vs_blur, 1.0, "beam-gain-auto resets gain to 1.0")
+
+    player.bindings["beam-subframes-cycle"]()
+    equal(player.native["user-data/ai/beam"]["subframes-auto"], false, "subframes-auto false after cycle")
+    player.bindings["beam-reset-auto"]()
+    equal(player.native["user-data/ai/beam"]["subframes-auto"], true, "beam-reset-auto restores subframes-auto")
+    equal(player.native["user-data/ai/beam"]["gain-auto"], true, "beam-reset-auto restores gain-auto")
+    equal(player.native["user-data/ai/beam"]["strength-auto"], true, "beam-reset-auto restores strength-auto")
+
+    player.messages["beam"]("autotune-toggle")
+    equal(player.native["user-data/ai/beam"]["autotune"], false, "beam autotune-toggle turns autotune off")
+    player.bindings["beam-autotune-toggle"]()
+    equal(player.native["user-data/ai/beam"]["autotune"], true, "beam-autotune-toggle turns autotune on")
+
     player.bindings["beam-chroma-toggle"]()
     equal(api.state.chroma_balance, 0, "beam-chroma-toggle flips to 0")
+    equal(player.native["user-data/ai/beam"]["chroma-balance"], false, "user-data/ai/beam/chroma-balance false")
     player.bindings["beam-anti-retention-toggle"]()
     equal(player.props["temporal-dither"], "no", "LCD anti-retention restores temporal-dither")
+    equal(player.native["user-data/ai/beam"]["anti-retention"], true, "user-data/ai/beam/anti-retention true")
 end
 
--- 7. Autotune cadence feedback + delayed-present ducking
+-- 8. Autotune cadence feedback + 10 Hz polled delayed-present ducking
 do
     local player = new_player(sdr(165, 24, {
         ["vf"] = "@hwup:hwup,@vfg:vfg:fps=auto",
@@ -335,9 +447,11 @@ do
     equal(player.count("vf-command", "vfg", "out-fps"), before + 1, "two bad ticks retarget")
     near(last_out_fps(player), 82.5, "autotune retargets display/k", 1e-6)
 
-    player.observed["vo-delayed-frame-count"]("vo-delayed-frame-count", 3)
+    -- Trigger ducking via the 10 Hz poll timer (NOT an MP_EVENT_TICK observer!)
+    player.props["vo-delayed-frame-count"] = 3
+    player.timers[1].callback()
     for _ = 1, 3 do player.now = player.now + 0.05; api.duck_tick() end
-    near(api.state.duck, 1.0, "duck fades to full mute")
+    near(api.state.duck, 1.0, "10 Hz poll triggers duck fade to full mute")
     contains(opts_of(player), "crt-beam-sim/strength=0.000", "duck mutes strength")
 end
 

@@ -1,19 +1,24 @@
 -- vfg-sync.lua -- Keep VFG's max-fps / auto-max and TrueHDR's SDR/HDR enable
--- and peak luminance aligned with the active display output.
+-- and peak luminance aligned with the active display output, and publish
+-- reactive user-data/ai/vfg-sync state for the RMB context menu.
 
 local mp = _G.mp or require "mp"
 
 local FALLBACK_FPS = 60
 local MAX_FPS = 1000
+local DEFAULT_TRUEHDR_LUM = 630
 local last_cap
 local last_auto_max
+local automax_manual = nil
 local last_chain
 local attempts, attempt_key = 0, nil
 
 -- TrueHDR display-aware sync state:
---   manual_override == nil  -> auto (enable on HDR target, disable on SDR target)
---   manual_override == true/false -> user forced on/off via truehdr-toggle
+--   truehdr_manual == nil         -> auto (enable on HDR target, disable on SDR target)
+--   truehdr_manual == true/false  -> user forced on/off
+--   truehdr_lum_manual == number  -> user manually pinned peak luminance
 local truehdr_manual = nil
+local truehdr_lum_manual = nil
 local last_truehdr_en = nil
 local last_truehdr_lum = nil
 
@@ -58,12 +63,28 @@ local function has_filter(chain, name)
     return false
 end
 
+local function publish_vfg_sync()
+    if type(mp.set_property_native) ~= "function" then return end
+    mp.set_property_native("user-data/ai/vfg-sync", {
+        ["max-fps"] = last_cap or current_cap(),
+        ["active"]  = has_filter(last_chain, "vfg"),
+    })
+end
+
+local function notify_nr_truehdr(en, lum)
+    if type(mp.commandv) == "function" then
+        mp.commandv("script-message-to", "nr_toggle", "truehdr", "sync",
+                    en and "yes" or "no", tostring(lum or DEFAULT_TRUEHDR_LUM))
+    end
+end
+
 local function apply_vfg(force)
     if not has_filter(last_chain, "vfg") then
+        publish_vfg_sync()
         return
     end
     local cap = current_cap()
-    local amax = panel_auto_max(cap)
+    local amax = automax_manual or panel_auto_max(cap)
     if not force and cap == last_cap and amax == last_auto_max then
         return
     end
@@ -88,8 +109,12 @@ local function apply_vfg(force)
             })
             if err2 == nil then
                 last_auto_max = amax
+                if type(mp.commandv) == "function" then
+                    mp.commandv("script-message-to", "nr_toggle", "vfg", "sync-automax", tostring(amax))
+                end
             end
         end
+        publish_vfg_sync()
     end
 end
 
@@ -102,7 +127,7 @@ local function detect_target_hdr()
         if type(tp) == "number" and tp > 0 and tp < 9900 then
             peak = tp
         else
-            peak = 650
+            peak = DEFAULT_TRUEHDR_LUM
         end
     end
     local lum = math.floor(clamp(peak, 400, 2000) + 0.5)
@@ -113,19 +138,22 @@ local function apply_truehdr(force)
     if not has_filter(last_chain, "truehdr") then
         return
     end
-    local target_hdr, lum = detect_target_hdr()
+    local target_hdr, auto_lum = detect_target_hdr()
+    local lum = truehdr_lum_manual or auto_lum
     local want_en
     if truehdr_manual ~= nil then
         want_en = truehdr_manual
     else
         want_en = target_hdr
     end
+    local changed = false
     if force or want_en ~= last_truehdr_en then
         local _, err = mp.command_native({
             "vf-command", "truehdr", "enable", want_en and "yes" or "no",
         })
         if err == nil then
             last_truehdr_en = want_en
+            changed = true
         end
     end
     if want_en and (force or lum ~= last_truehdr_lum) then
@@ -134,7 +162,11 @@ local function apply_truehdr(force)
         })
         if err == nil then
             last_truehdr_lum = lum
+            changed = true
         end
+    end
+    if changed then
+        notify_nr_truehdr(last_truehdr_en, last_truehdr_lum or lum)
     end
 end
 
@@ -151,6 +183,7 @@ local function on_filter_change(_, chain)
         last_truehdr_lum = nil
     end
     last_chain = chain
+    publish_vfg_sync()
     apply(false)
 end
 
@@ -185,15 +218,18 @@ mp.register_event("start-file", function()
     last_truehdr_en = nil
     last_truehdr_lum = nil
 end)
+-- Deduplicate startup file-loaded / video-reconfig bursts via apply(false):
+-- start-file clears cached state so the first event applies once, while a
+-- back-to-back reconfig with identical display/target params emits 0 duplicates.
 mp.register_event("file-loaded", function()
-    apply(true)
+    apply(false)
 end)
 mp.register_event("video-reconfig", function()
-    apply(true)
+    apply(false)
 end)
 
 mp.add_key_binding(nil, "truehdr-toggle", toggle_truehdr)
-mp.register_script_message("truehdr", function(cmd)
+mp.register_script_message("truehdr", function(cmd, arg1)
     cmd = (cmd or ""):lower()
     if cmd == "toggle" then
         toggle_truehdr()
@@ -207,7 +243,34 @@ mp.register_script_message("truehdr", function(cmd)
         mp.osd_message("TrueHDR: OFF (manual)", 2.0)
     elseif cmd == "auto" then
         truehdr_manual = nil
+        truehdr_lum_manual = nil
         apply_truehdr(true)
         mp.osd_message("TrueHDR: AUTO (" .. (last_truehdr_en and "HDR target ON" or "SDR target OFF") .. ")", 2.0)
+    elseif cmd == "manual-enable" then
+        local v = (arg1 or ""):lower()
+        truehdr_manual = (v == "yes" or v == "true" or v == "1")
+        last_truehdr_en = truehdr_manual
+    elseif cmd == "manual-lum" then
+        local lum = tonumber(arg1)
+        if lum then
+            truehdr_lum_manual = math.floor(clamp(lum, 400, 2000) + 0.5)
+            last_truehdr_lum = truehdr_lum_manual
+        end
     end
 end)
+
+mp.register_script_message("vfg", function(cmd, arg1)
+    cmd = (cmd or ""):lower()
+    if cmd == "manual-automax" then
+        local n = tonumber(arg1)
+        if n then
+            automax_manual = math.floor(clamp(n, 2, 8) + 0.5)
+            last_auto_max = automax_manual
+        end
+    elseif cmd == "auto-automax" then
+        automax_manual = nil
+        apply_vfg(true)
+    end
+end)
+
+publish_vfg_sync()

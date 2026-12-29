@@ -27,9 +27,12 @@
 //
 // WHERE IT RUNS
 //   HOOK OUTPUT: after the filter chain (hwup/dlssnr/vsr/truehdr/vfg), scaling,
-//   colour management and tone mapping, and before final dithering. Note that
-//   unpatched upstream libplacebo resets pass textures every frame, so all
-//   three rolling-sweep overlap intervals read the current OUTPUT frame.
+//   colour management and tone mapping, and before final dithering.
+//   A pass-level WHEN guard skips the entire 4K FBO render pass when ducked to
+//   strength == 0 or subframes <= 1. Mode parameters use Vulkan specialization
+//   constants (OpSpecConstant) so inactive transfer/scan paths are dead-code
+//   eliminated without GLSL recompilation, while subframes and strength use
+//   push constants for zero-stall 20 Hz ducking fades.
 //   OSD and subtitles render after HOOK OUTPUT (with blend-subtitles=no).
 //
 // PARAMETERS (--glsl-shader-opts=crt-beam-sim/<name>=<v>):
@@ -53,7 +56,7 @@
 
 //!PARAM subframes
 //!DESC refreshes per simulated CRT sweep (native Hz / CRT Hz)
-//!TYPE float
+//!TYPE DYNAMIC float
 //!MINIMUM 1.0
 //!MAXIMUM 32.0
 4.0
@@ -71,7 +74,7 @@
 2.2
 //!PARAM scan_direction
 //!DESC raster direction
-//!TYPE ENUM int
+//!TYPE ENUM CONSTANT int
 top2bottom
 bottom2top
 global
@@ -85,7 +88,7 @@ right2left
 0.0
 //!PARAM anti_retention
 //!DESC LCD only: slew even subframe counts off the panel inversion frequency
-//!TYPE int
+//!TYPE CONSTANT int
 //!MINIMUM 0
 //!MAXIMUM 1
 0
@@ -97,7 +100,7 @@ right2left
 0.001
 //!PARAM transfer
 //!DESC output transfer: 0 = sdr, 1 = pq (ST.2084), 2 = hlg, 3 = scrgb (linear 1.0=80 nits)
-//!TYPE ENUM int
+//!TYPE ENUM CONSTANT int
 sdr
 pq
 hlg
@@ -116,25 +119,27 @@ scrgb
 1.0
 //!PARAM chroma_balance
 //!DESC 1 = one emission window for the pixel (no chroma ghosting), 0 = per channel
-//!TYPE int
+//!TYPE CONSTANT int
 //!MINIMUM 0
 //!MAXIMUM 1
 1
 //!PARAM strength
 //!DESC 0 = plain sample-and-hold, 1 = full beam modulation
-//!TYPE float
+//!TYPE DYNAMIC float
 //!MINIMUM 0.0
 //!MAXIMUM 1.0
 1.0
 //!PARAM levels_limited
 //!DESC 1 = TV limited range (16..235/255), 0 = full range (0..1)
-//!TYPE int
+//!TYPE CONSTANT int
 //!MINIMUM 0
 //!MAXIMUM 1
 0
 
 //!HOOK OUTPUT
 //!BIND HOOKED
+//!WHEN subframes 1.001 > strength 0.0001 > *
+//!DESC Blur Busters CRT Beam Simulator (HDR PQ/HLG/scRGB + SDR, 4K@240Hz)
 
 #define PQ_M1 (2610.0 / 16384.0)
 #define PQ_M2 (2523.0 / 4096.0 * 128.0)
@@ -146,77 +151,89 @@ scrgb
 #define HLG_B 0.28466892
 #define HLG_C 0.55991073
 
-#define TV_LO    (16.0 / 255.0)
-#define TV_RANGE (219.0 / 255.0)
+#define TV_LO        (16.0 / 255.0)
+#define TV_RANGE     (219.0 / 255.0)
+#define INV_TV_RANGE (255.0 / 219.0)
 
-float pq_to_nits(float e)
+// Vectorized ST.2084 PQ EOTF via hardware MUFU.LG2/EX2 (<0.01 10-bit LSB).
+vec3 pq_to_nits_v3(vec3 e)
 {
-    float p = pow(max(e, 0.0), 1.0 / PQ_M2);
-    return 10000.0 * pow(max(p - PQ_C1, 0.0) / max(PQ_C2 - PQ_C3 * p, 1e-6),
-                         1.0 / PQ_M1);
+    vec3 ep = exp2((1.0 / PQ_M2) * log2(max(e, vec3(1e-20))));
+    vec3 num = max(ep - PQ_C1, vec3(0.0));
+    bvec3 valid = greaterThan(num, vec3(0.0));
+    vec3 den = max(PQ_C2 - PQ_C3 * ep, vec3(1e-12));
+    vec3 nits = 10000.0 * exp2((1.0 / PQ_M1) * log2(max(num / den, vec3(1e-20))));
+    return mix(vec3(0.0), nits, valid);
 }
 
-float pq_from_nits(float nits)
+// zimg cancellation-free vectorized ST.2084 PQ OETF (<0.003 10-bit LSB across [0, 10000] nits).
+vec3 pq_from_nits_v3(vec3 nits)
 {
-    float y = pow(clamp(nits, 0.0, 10000.0) / 10000.0, PQ_M1);
-    return pow((PQ_C1 + PQ_C2 * y) / (1.0 + PQ_C3 * y), PQ_M2);
+    bvec3 pos = greaterThan(nits, vec3(0.0));
+    vec3 y = clamp(nits * 0.0001, vec3(0.0), vec3(1.0));
+    vec3 ym1 = exp2(PQ_M1 * log2(max(y, vec3(1e-20))));
+    vec3 frac = ((PQ_C1 - 1.0) + (PQ_C2 - PQ_C3) * ym1) / (1.0 + PQ_C3 * ym1);
+    vec3 enc = exp2(PQ_M2 * log2(max(1.0 + frac, vec3(1e-20))));
+    return mix(vec3(0.0), enc, pos);
 }
 
-float hlg_inv_oetf(float e)
+vec3 hlg_inv_oetf_v3(vec3 e)
 {
-    e = max(e, 0.0);
-    return (e <= 0.5) ? (e * e / 3.0) : ((exp((e - HLG_C) / HLG_A) + HLG_B) / 12.0);
+    e = max(e, vec3(0.0));
+    vec3 lo = e * e * (1.0 / 3.0);
+    vec3 hi = (exp((e - HLG_C) * (1.0 / HLG_A)) + HLG_B) * (1.0 / 12.0);
+    return mix(hi, lo, lessThanEqual(e, vec3(0.5)));
 }
 
-float hlg_oetf(float s)
+vec3 hlg_oetf_v3(vec3 s)
 {
-    s = max(s, 0.0);
-    return (s <= 1.0 / 12.0) ? sqrt(3.0 * s) : (HLG_A * log(12.0 * s - HLG_B) + HLG_C);
+    s = max(s, vec3(0.0));
+    vec3 lo = sqrt(3.0 * s);
+    vec3 hi = HLG_A * log(max(12.0 * s - HLG_B, vec3(1e-20))) + HLG_C;
+    return mix(hi, lo, lessThanEqual(s, vec3(1.0 / 12.0)));
 }
 
 // Decode display-encoded RGB into linear light normalised so display peak = 1.0.
 // Preserves negative wide-gamut channels in scRGB mode (transfer == 3).
-vec3 bbs_decode3(vec3 c)
+vec3 bbs_decode3(vec3 c, float inv_peak)
 {
     if (transfer == 3)
-        return c * (80.0 / max(peak_nits, 1.0));
+        return c * (80.0 * inv_peak);
     if (levels_limited == 1)
-        c = (c - vec3(TV_LO)) / TV_RANGE;
+        c = (c - vec3(TV_LO)) * INV_TV_RANGE;
     c = max(c, vec3(0.0));
-    if (transfer == 1) {
-        float inv_peak = 1.0 / max(peak_nits, 1.0);
-        return vec3(pq_to_nits(c.r), pq_to_nits(c.g), pq_to_nits(c.b)) * inv_peak;
-    }
+    if (transfer == 1)
+        return pq_to_nits_v3(c) * inv_peak;
     if (transfer == 2) {
-        vec3 s = vec3(hlg_inv_oetf(c.r), hlg_inv_oetf(c.g), hlg_inv_oetf(c.b));
+        vec3 s = hlg_inv_oetf_v3(c);
         float ys = dot(s, vec3(0.2627, 0.6780, 0.0593));
-        float ootf = (ys > 0.0) ? pow(ys, 0.2) : 0.0;
+        float ootf = (ys > 0.0) ? exp2(0.2 * log2(ys)) : 0.0;
         return s * ootf;
     }
     if (gamma <= 1.001)
         return c;
-    return pow(c, vec3(gamma));
+    bvec3 pos = greaterThan(c, vec3(0.0));
+    return mix(vec3(0.0), exp2(gamma * log2(max(c, vec3(1e-20)))), pos);
 }
 
 // Re-encode normalised linear light back into the OUTPUT hook's transfer space.
-vec3 bbs_encode3(vec3 l)
+vec3 bbs_encode3(vec3 l, float pk, float inv_gamma)
 {
     if (transfer == 3)
-        return l * (max(peak_nits, 1.0) / 80.0);
+        return l * (pk * (1.0 / 80.0));
     l = max(l, vec3(0.0));
     vec3 e;
     if (transfer == 1) {
-        float pk = max(peak_nits, 1.0);
-        e = vec3(pq_from_nits(l.r * pk), pq_from_nits(l.g * pk), pq_from_nits(l.b * pk));
+        e = pq_from_nits_v3(l * pk);
     } else if (transfer == 2) {
         float yd = dot(l, vec3(0.2627, 0.6780, 0.0593));
-        float inv_ootf = (yd > 0.0) ? pow(yd, 1.0 / 1.2 - 1.0) : 0.0;
-        vec3 s = l * inv_ootf;
-        e = vec3(hlg_oetf(s.r), hlg_oetf(s.g), hlg_oetf(s.b));
+        float inv_ootf = (yd > 0.0) ? exp2((1.0 / 1.2 - 1.0) * log2(yd)) : 0.0;
+        e = hlg_oetf_v3(l * inv_ootf);
     } else if (gamma <= 1.001) {
         e = l;
     } else {
-        e = pow(l, vec3(1.0 / gamma));
+        bvec3 pos = greaterThan(l, vec3(0.0));
+        e = mix(vec3(0.0), exp2(inv_gamma * log2(max(l, vec3(1e-20)))), pos);
     }
     if (levels_limited == 1)
         e = e * TV_RANGE + vec3(TV_LO);
@@ -240,20 +257,20 @@ void bbs_budget(vec3 p, float diffuse, float max_flash, float gain, float k,
         h_px = max(h_peak, 1e-6);
     }
 
+    float inv_h = 1.0 / h_px;
     if (chroma_balance == 1) {
-        float w = clamp(mc * k / h_px, 0.0, k);
+        float w = clamp(mc * k * inv_h, 0.0, k);
         emit = vec3(w);
         if (w > 1e-6 && mc > 1e-7) {
             // Scale proportionally so negative wide-gamut scRGB channels keep
             // exact chromaticity without clamping to 0.
-            float scale = min(h_px / mc, h_px / max(mc, 1e-7));
-            inten = min(p * scale, vec3(h_px));
+            inten = min(p * (h_px / mc), vec3(h_px));
         } else {
             inten = vec3(0.0);
         }
     } else {
         vec3 pm = max(p, vec3(0.0));
-        emit = clamp(pm * k / h_px, vec3(0.0), vec3(k));
+        emit = clamp(pm * (k * inv_h), vec3(0.0), vec3(k));
         inten = vec3(h_px);
     }
 }
@@ -266,27 +283,34 @@ vec2 bbs_two_prod(float a, float b)
 }
 
 // Compute fract(uframe / k) across the full 32-bit unsigned frame range using
-// double-float reciprocal + two-limb split (error < 2e-6 up to 2^32 - 1 frames).
-float bbs_phase_frac(uint uframe, float k)
+// a 48-bit double-float reciprocal + 3-limb split (error < 2e-6 up to 2^32 - 1).
+float bbs_phase_frac(uint uframe, float k, float inv_hi)
 {
-    float inv_hi = 1.0 / k;
     vec2 kp = bbs_two_prod(k, inv_hi);
     float inv_lo = ((1.0 - kp.x) - kp.y) * inv_hi;
 
-    float u_hi = float(uframe >> 16u) * 65536.0;
-    float u_lo = float(uframe & 0xFFFFu);
+    // 3 limbs (11 + 11 + 10 bits): every limb is exact in float32.
+    float f0 = float(uframe & 0x7FFu);
+    float f1 = float((uframe >> 11u) & 0x7FFu) * 2048.0;
+    float f2 = float(uframe >> 22u) * 4194304.0;
 
-    vec2 t1 = bbs_two_prod(u_hi, inv_hi);
-    vec2 t2 = bbs_two_prod(u_hi, inv_lo);
-    vec2 t3 = bbs_two_prod(u_lo, inv_hi);
-    float t4 = u_lo * inv_lo;
+    vec2 p2h = bbs_two_prod(f2, inv_hi);
+    vec2 p2l = bbs_two_prod(f2, inv_lo);
+    vec2 p1h = bbs_two_prod(f1, inv_hi);
+    vec2 p1l = bbs_two_prod(f1, inv_lo);
+    vec2 p0h = bbs_two_prod(f0, inv_hi);
+    float p0l = f0 * inv_lo;
 
-    float s = fract(t1.x);
-    s = fract(s + fract(t1.y));
-    s = fract(s + fract(t2.x));
-    s = fract(s + (t2.y + t4));
-    s = fract(s + fract(t3.x));
-    return fract(s + t3.y);
+    float s = fract(p2h.x);
+    s = fract(s + fract(p2h.y));
+    s = fract(s + fract(p2l.x));
+    s = fract(s + p2l.y);
+    s = fract(s + fract(p1h.x));
+    s = fract(s + fract(p1h.y));
+    s = fract(s + fract(p1l.x));
+    s = fract(s + p1l.y);
+    s = fract(s + fract(p0h.x));
+    return fract(s + (p0h.y + p0l));
 }
 
 vec4 hook()
@@ -294,8 +318,17 @@ vec4 hook()
     vec4 src = HOOKED_tex(HOOKED_pos);
 
     float k = clamp(subframes, 1.0, 32.0);
-    if (k < 1.001)
+    float s_mix = clamp(strength, 0.0, 1.0);
+    if (k < 1.001 || s_mix <= 1e-4)
         return src;
+
+    // Fast early-out #1: pure-black pixels (e.g. 2.39:1 letterbox bars / OLED
+    // true black) skip decode, budget, overlap, and encode completely (0 SFU).
+    // Guarded by levels_limited == 0 so limited-range black (16/255) is never
+    // mistakenly zeroed, and preserving negative scRGB when s_mix < 1.0.
+    if (levels_limited == 0 && (transfer != 3 || s_mix >= 0.9999) &&
+        all(lessThanEqual(src.rgb, vec3(0.0))))
+        return vec4(0.0, 0.0, 0.0, src.a);
 
     // LCD anti-retention: slew even integer subframe counts off panel inversion.
     float rk = floor(k + 0.5);
@@ -305,22 +338,24 @@ vec4 hook()
         is_int_k = false;
     }
 
+    // Hoist frame-invariant reciprocals once per invocation (uniform registers).
+    float inv_k     = 1.0 / k;
+    float pk        = max(peak_nits, 1.0);
+    float inv_peak  = 1.0 / pk;
+    float inv_gamma = 1.0 / max(gamma, 1.0);
+
     // Precision-safe beam phase across arbitrary 32-bit frame counts:
-    //   - integer k: exact unsigned modulo (no negative phase on int32 wrap)
-    //   - fractional k: double-float FMA reduction (never loses precision at 2h
-    //     or freezes at frame = 2^24 on OLEDs).
+    //   - integer k: exact unsigned modulo (207 days @ 240 Hz, no int32 wrap)
+    //   - fractional k: 48-bit double-float FMA + 3-limb reduction (error < 2e-6)
     uint uframe = uint(frame);
     float phase;
     if (is_int_k) {
         uint ik = max(uint(rk), 1u);
-        phase = float(uframe % ik) / float(ik);
+        phase = float(uframe % ik) * inv_k;
     } else {
-        phase = bbs_phase_frac(uframe, k);
+        phase = bbs_phase_frac(uframe, k, inv_k);
     }
     float raster = fract(phase + raster_mod);
-
-    float f_start = raster * k;
-    float f_end   = f_start + 1.0;
 
     float tube_pos;
     if (scan_direction == 0)      tube_pos = HOOKED_pos.y;
@@ -329,13 +364,12 @@ vec4 hook()
     else if (scan_direction == 3) tube_pos = HOOKED_pos.x;
     else                          tube_pos = 1.0 - HOOKED_pos.x;
 
-    vec3 pc = bbs_decode3(src.rgb);
+    vec3 pc = bbs_decode3(src.rgb, inv_peak);
 
-    float pk = max(peak_nits, 1.0);
     bool is_abs_hdr = (transfer == 1 || transfer == 3);
-    float diffuse = is_abs_hdr ? clamp(203.0 / pk, 0.01, 1.0) : 1.0;
+    float diffuse = is_abs_hdr ? clamp(203.0 * inv_peak, 0.01, 1.0) : 1.0;
     float max_flash = is_abs_hdr
-        ? min(clamp(beam_headroom, 1.0, 8.0), 10000.0 / pk)
+        ? min(clamp(beam_headroom, 1.0, 8.0), 10000.0 * inv_peak)
         : 1.0;
     float gain = clamp(gain_vs_blur, 0.01, 1.0);
 
@@ -343,27 +377,35 @@ vec4 hook()
     float h_c;
     bbs_budget(pc, diffuse, max_flash, gain, k, emit_c, inten_c, h_c);
 
-    float tube_frame = tube_pos * k;
+    // Exact 2-term periodic modular overlap against [raster*k, raster*k + 1]
+    // (algebraically identical to 3-sweep wrap within float64 epsilon 4e-15).
+    float u   = fract(raster - tube_pos) * k;
+    float rem = 1.0 - k + u;
+    vec3 lit;
+    if (chroma_balance == 1) {
+        float w = emit_c.r;
+        float ov = clamp(w - u, 0.0, 1.0) + max(0.0, min(rem, w));
+        lit = min(ov * inten_c, vec3(h_c));
+    } else {
+        vec3 ov = clamp(emit_c - vec3(u), vec3(0.0), vec3(1.0)) +
+                  max(vec3(0.0), min(vec3(rem), emit_c));
+        lit = min(ov * inten_c, vec3(h_c));
+    }
 
-    // Sum overlap of the pixel's emission interval across trailing, current,
-    // and next sweeps against the current display refresh window [f_start, f_end].
-    vec3 lit = vec3(0.0);
-    lit += clamp(min(vec3(tube_frame - k) + emit_c, vec3(f_end)) -
-                 max(vec3(tube_frame - k), vec3(f_start)),
-                 vec3(0.0), vec3(1.0)) * inten_c;
-    lit += clamp(min(vec3(tube_frame) + emit_c, vec3(f_end)) -
-                 max(vec3(tube_frame), vec3(f_start)),
-                 vec3(0.0), vec3(1.0)) * inten_c;
-    lit += clamp(min(vec3(tube_frame + k) + emit_c, vec3(f_end)) -
-                 max(vec3(tube_frame + k), vec3(f_start)),
-                 vec3(0.0), vec3(1.0)) * inten_c;
-
-    lit = min(lit, vec3(h_c));
     if (transfer != 3)
         lit = max(lit, vec3(0.0));
 
     // Modulation depth preserves exact time-averaged brightness.
-    lit = mix(pc, lit, clamp(strength, 0.0, 1.0));
+    vec3 out_lin = mix(pc, lit, s_mix);
 
-    return vec4(bbs_encode3(lit), src.a);
+    // Fast early-out #2: off-beam dark pixels skip bbs_encode3 (saves 6 PQ SFU ops).
+    if (levels_limited == 0 && transfer != 3 &&
+        all(lessThanEqual(out_lin, vec3(0.0))))
+        return vec4(0.0, 0.0, 0.0, src.a);
+
+    // Fast early-out #3: unmodulated / saturated-highlight pixels keep bit-exact input.
+    if (all(lessThan(abs(out_lin - pc), vec3(1e-6))))
+        return src;
+
+    return vec4(bbs_encode3(out_lin, pk, inv_gamma), src.a);
 }

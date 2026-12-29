@@ -96,10 +96,10 @@ sha256sums=(
   'SKIP'
   'SKIP'
   'SKIP'
-  'fb61692f75a8c29087e8f11ad97683feb8e112a3ff29e909bc90d3601c066773'
-  'd6c7168923f76ec349c98aac898f1e57b57daf24c5d40e79c3ae4b41210b3879'
-  '753ad044a3f7c29150496e95d8694c5ced116d1a442975adab942d1da3fd873d'
-  'bdcfb26e8089dafd445c576bac1b5c85dacbbb2e26ede71ac53beff3a8b8fea9'
+  'c2578da5141615b7c6152e03824c95a4197eb785fca27f1596750bdeffc9e45e'
+  'b0ebd3d436c088cb7fcd8764024ddb8870cbe43955ccbb14ddffdddcf59763ca'
+  '7967d8c570b39812510e55523c1156b10869a973f5302ff8a6e80c9f5f353344'
+  '5574d8246cbe14f8e20a5fa97a5f58dc544786e67eac02174ce5d7de5975d5e4'
   '2679f4285a335a25e86b69e436250d29641a2d086d20602b5f42ab818adfe380'
 )
 
@@ -190,11 +190,46 @@ build() {
     printf '%s' "${out[*]}"
   }
 
-  # Remap $srcdir out of compiled objects so built binaries never embed build paths.
+  # Remap $srcdir out of compiled objects so built binaries never embed build paths,
+  # and enable release vectorization + section GC + PIC non-interposition on ELF.
+  local use_clang_lto="${USE_CLANG_LTO:-0}"
   local prefix_map="-ffile-prefix-map=$srcdir=."
-  CFLAGS="${CFLAGS:-} $prefix_map"
-  CXXFLAGS="${CXXFLAGS:-} $prefix_map"
+  local perf_cflags="-O3 -fno-semantic-interposition -ffunction-sections -fdata-sections $prefix_map"
+  CFLAGS="${CFLAGS:-} $perf_cflags"
+  CXXFLAGS="${CXXFLAGS:-} $perf_cflags"
   export CFLAGS CXXFLAGS
+
+  _linker_works() {
+    local probe="$srcdir/.ld-probe"
+    printf 'int main(void){return 0;}\n' \
+      | "${CC:-cc}" -x c - "$1" -o "$probe" >/dev/null 2>&1
+    local rc=$?
+    rm -f "$probe"
+    return "$rc"
+  }
+
+  local ld_fast=""
+  local -a lp_lto_args=() mpv_lto_args=() ffmpeg_lto_args=()
+  if [[ "$use_clang_lto" == 1 ]]; then
+    msg 'USE_CLANG_LTO=1: building static libplacebo, FFmpeg, and mpv with Clang ThinLTO'
+    export CC=clang CXX=clang++ AR=llvm-ar NM=llvm-nm RANLIB=llvm-ranlib
+    CFLAGS=$(_strip_lto "$CFLAGS")
+    CXXFLAGS=$(_strip_lto "$CXXFLAGS")
+    LDFLAGS=$(_strip_lto "${LDFLAGS:-}")
+    if command -v ld.lld >/dev/null 2>&1 && _linker_works -fuse-ld=lld; then
+      ld_fast="-fuse-ld=lld -Wl,--thinlto-cache-dir=$srcdir/thinlto-cache"
+    elif command -v mold >/dev/null 2>&1 && _linker_works -fuse-ld=mold; then
+      ld_fast='-fuse-ld=mold'
+    fi
+    lp_lto_args=(-Db_lto=true -Db_lto_mode=thin)
+    mpv_lto_args=(-Db_lto=true -Db_lto_mode=thin)
+    ffmpeg_lto_args=(--toolchain=llvm --enable-lto=thin)
+  elif [[ "${LDFLAGS:-}" != *-fuse-ld=* ]] \
+      && command -v mold >/dev/null 2>&1 \
+      && _linker_works -fuse-ld=mold; then
+    ld_fast='-fuse-ld=mold'
+    msg 'Using mold linker (-fuse-ld=mold)'
+  fi
 
   export PKG_CONFIG_PATH="$prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
   export PATH="$tools/bin:$PATH"
@@ -223,10 +258,20 @@ EOF
     return 1
   fi
 
-  cd "$srcdir/nasm-${_nasmver}"
-  ./configure --prefix="$tools"
-  make -j"$jobs"
-  make install
+  local host_nasm_ver=""
+  if command -v nasm >/dev/null 2>&1; then
+    host_nasm_ver=$(nasm -v 2>/dev/null | sed -n 's/^NASM version \([0-9][0-9.]*\).*/\1/p')
+  fi
+  if [[ -n "$host_nasm_ver" \
+        && "$(printf '%s\n2.15\n' "$host_nasm_ver" | sort -V | head -1)" == "2.15" ]]; then
+    msg "Using host nasm $host_nasm_ver (>= 2.15), skipping source build"
+  else
+    msg "Building nasm ${_nasmver} from source"
+    cd "$srcdir/nasm-${_nasmver}"
+    ./configure --prefix="$tools"
+    make -j"$jobs"
+    make install
+  fi
 
   cd "$srcdir/nv-codec-headers"
   make install PREFIX="$prefix"
@@ -237,7 +282,9 @@ EOF
     --prefix="$prefix" \
     --libdir=lib \
     --buildtype=plain \
+    -Db_ndebug=true \
     --default-library=static \
+    "${lp_lto_args[@]}" \
     -Dvulkan=enabled \
     -Dshaderc=enabled \
     -Ddovi=enabled \
@@ -253,6 +300,11 @@ EOF
   meson compile -C build-lp -j"$jobs"
   meson install -C build-lp
 
+  # libplacebo is static-only and its C++ convert.cc uses libstdc++
+  # (std::from_chars/std::to_chars). Add -lstdc++ to both Libs: (so non-static
+  # pkg-config queries under strict linkers like mold resolve it directly) and
+  # Libs.private:.
+  sed -i 's/^Libs:.*/& -lstdc++/' "$prefix/lib/pkgconfig/libplacebo.pc"
   if grep -q '^Libs\.private:' "$prefix/lib/pkgconfig/libplacebo.pc"; then
     sed -i 's/^Libs\.private:.*/& -lstdc++/' "$prefix/lib/pkgconfig/libplacebo.pc"
   else
@@ -269,6 +321,11 @@ EOF
 
   msg "Building FFmpeg (static, ${_ffmpegver} @ ${_ffmpegcommit:0:8})"
   cd "$srcdir/FFmpeg"
+  local ffmpeg_cflags="$perf_cflags -I$prefix/include"
+  [[ "$use_clang_lto" == 1 ]] || ffmpeg_cflags="-fno-lto $ffmpeg_cflags"
+  # Playback-safe prune: keeps 100% of decoders, demuxers, parsers, protocols,
+  # BSFs, HDMI Atmos/TrueHD/DTS-HD spdif passthrough, screenshots, ac3, atempo/
+  # aresample/afir, and bwdif/yadif/scale_cuda. (libpostproc was removed in FFmpeg 8+.)
   CFLAGS=$(_strip_lto "$CFLAGS") \
   CXXFLAGS=$(_strip_lto "$CXXFLAGS") \
   LDFLAGS=$(_strip_lto "${LDFLAGS:-}") \
@@ -277,12 +334,23 @@ EOF
     --disable-shared \
     --enable-static \
     --enable-pic \
+    --disable-programs \
     --disable-doc \
     --disable-debug \
-    --disable-programs \
+    --disable-avdevice \
+    --disable-devices \
+    --disable-amf \
+    --disable-v4l2-m2m \
+    --disable-encoders \
+    --enable-encoder=png,mjpeg,bmp,ppm,ac3,wrapped_avframe,rawvideo,pcm_s16le,pcm_s24le,pcm_f32le \
+    --disable-muxers \
+    --enable-muxer=spdif,matroska,webm,mp4,mov,mpegts,flac,ogg,opus,mp3,wav,adts,avif,image2,rawvideo,null \
+    --disable-filters \
+    --enable-filter=abuffer,buffer,abuffersink,buffersink,afade,aformat,afir,amerge,amix,amovie,anull,apad,aresample,asetpts,asetrate,ashowinfo,asplit,atempo,atrim,channelmap,channelsplit,dynaudnorm,loudnorm,pan,silencedetect,volume,bwdif,bwdif_cuda,crop,delogo,drawbox,eq,field,format,fps,framestep,gradfun,hflip,hqdn3d,hstack,interlace,kerndeint,negate,null,overlay,pad,pullup,rotate,scale,scale_cuda,select,setpts,showinfo,split,subtitles,thumbnail,tile,transpose,trim,unsharp,vflip,vstack,w3fdif,yadif,yadif_cuda \
+    "${ffmpeg_lto_args[@]}" \
     --pkg-config-flags=--static \
-    --extra-cflags="-fno-lto $prefix_map -I$prefix/include" \
-    --extra-ldflags="-L$prefix/lib" \
+    --extra-cflags="$ffmpeg_cflags" \
+    --extra-ldflags="-L$prefix/lib${ld_fast:+ $ld_fast}" \
     --enable-libdav1d \
     --enable-libvpx \
     --enable-libplacebo \
@@ -300,12 +368,18 @@ EOF
 
   msg 'Building mpv (static libplacebo + FFmpeg, VFX filters)'
   cd "$srcdir/mpv"
+  # Pass linker flags via LDFLAGS (not -Dc_link_args, which overrides env LDFLAGS
+  # in Meson) so makepkg/Debian hardening and CUDA -L paths remain intact.
+  LDFLAGS="${LDFLAGS:-}${ld_fast:+ $ld_fast} -Wl,--gc-sections -Wl,-Bsymbolic-functions -Wl,--exclude-libs,ALL" \
   meson setup build \
     --prefix=/usr \
     --sysconfdir=/etc \
     --buildtype=plain \
+    -Db_ndebug=true \
     --wrap-mode=nodownload \
+    "${mpv_lto_args[@]}" \
     -Dlibmpv=true \
+    -Dlibavdevice=disabled \
     -Dvfx=enabled \
     -Dvulkan=enabled \
     -Dwayland=enabled \
@@ -315,9 +389,7 @@ EOF
     -Djavascript=disabled \
     -Dmanpage-build=disabled \
     -Dhtml-build=disabled \
-    -Dpdf-build=disabled \
-    -Dc_link_args='-Wl,--exclude-libs,ALL' \
-    -Dcpp_link_args='-Wl,--exclude-libs,ALL'
+    -Dpdf-build=disabled
   meson compile -C build -j"$jobs"
 }
 

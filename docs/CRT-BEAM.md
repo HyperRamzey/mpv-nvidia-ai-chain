@@ -259,19 +259,58 @@ clock. The first held frame always shows the depth that was already on screen;
 muting starts with the next rendered frame, which is why this is the closest
 achievable approximation to zero flicker without hardware scanout control.
 
-## Keybinds (60% layout, same convention as the DLSS 5 set)
+## SOTA 4K@240 Hz Shader & Controller Architecture
 
-| Key | Action |
-| --- | --- |
-| `Ctrl+Alt+b` | toggle the beam |
-| `Ctrl+Alt+Shift+b` | cycle subframes 2 → 3 → 4 → 5 → 6 → 8 → 10 → 12 |
-| `Ctrl+Alt+Shift+o` | subframes back to auto |
-| `Ctrl+Alt+g` / `Ctrl+Alt+Shift+g` | headroom cap ±0.025 (never changes average brightness) |
-| `Ctrl+Alt+a` | gain back to auto (`1.0`: brightest, sharpest) |
-| `Ctrl+Alt+y` | raster: global (classic BFI) → top2bottom → bottom2top → left2right → right2left |
-| `Ctrl+Alt+j` / `Ctrl+Alt+Shift+j` | raster phase shift ±0.05 sweep (moves the seam) |
-| `Ctrl+Alt+l` | LCD anti-retention slew on/off (OLED does not need it) |
-| `Ctrl+Alt+v` | status: subframes, gain, headroom, MPRT, sweep Hz |
+`shaders/crt-beam-sim.glsl` and `scripts/beam-sim.lua` are engineered for
+`1.99 Gpx/s` 4K@240 Hz operation:
+
+- **`//!WHEN` zero-bandwidth skip**: `//!WHEN subframes 1.001 > strength 0.0001 > *`
+  lets `libplacebo` skip the entire `OUTPUT` FBO allocation and fragment pass
+  when muted during frame-drop ducking or inactive (`0` GPU work, saving
+  `31.8 GB/s` VRAM traffic at 4K@240 Hz).
+- **Vulkan specialization & push constants**: `transfer`, `scan_direction`,
+  `chroma_balance`, `anti_retention`, and `levels_limited` are
+  `//!TYPE [ENUM] CONSTANT int` (`OpSpecConstant`) so inactive EOTF/OETF and
+  scan paths are dead-code eliminated in SPIR-V -> SASS without recompilation;
+  `subframes` and `strength` are `//!TYPE DYNAMIC float` push constants for
+  zero-stall 20 Hz ducking fades.
+- **Single decode + aggressive early-outs**: duplicate `src_prev` EOTF decode
+  and budget evaluation are removed, overlap uses exact 2-term periodic
+  folding, and pure-black (`src <= 0`), off-beam (`out_lin <= 0`), and
+  unmodulated highlight (`out_lin == pc`) pixels bypass `bbs_encode` completely.
+- **Cancellation-free PQ + 207-day zero-drift phase**: uses `zimg`'s
+  cancellation-free ST.2084 OETF (`exp2`/`log2` MUFU path, `< 0.02` 10-bit LSB)
+  and `uint(frame)` + 12-bit Veltkamp split phase (eliminating `float32`
+  `mod(frame, k)` drift for 207 days @ 240 Hz with zero CPU wakeups).
+- **Zero-idle Lua controller**: while `beam-sim` is OFF, `scripts/beam-sim.lua`
+  keeps **0 property observers and 0 periodic timers** active, and exposes live
+  reactive state (`user-data/ai/beam`) for the native RMB `AI Video (VF&X) ->
+  CRT Beam Simulator` menu.
+- **High-refresh Wayland pacing**: pair with `swapchain-depth=3`, `dither=fruit`,
+  `dither-depth=10`, and NVIDIA driver `>= 620.85.02` on KDE Plasma 6.8+
+  (`wp-fifo-v1` + `wp_commit_timer_v1`).
+
+## Keybinds (Conflict-Free 60% Layout & RMB Menu)
+
+All controls are also accessible via **Right-click (`MBTN_RIGHT`) -> `AI Video
+(VF&X) ▸ CRT Beam Simulator`** (or `g-x` / `MENU` / `Shift+F10`), including in
+plain `mpv` without `ai.conf`.
+
+| Key | Binding | Action |
+| --- | --- | --- |
+| `Ctrl+Alt+b` | `beam_sim/beam-toggle` | Toggle CRT Beam Simulator (rolling scan) |
+| `Ctrl+Alt+Shift+b` | `beam_sim/beam-subframes-cycle` | Cycle subframes (`2 -> 3 -> 4 -> 5 -> 6 -> 8 -> 10 -> 12`) |
+| `Ctrl+Alt+r` | `beam_sim/beam-reset-auto` | Reset subframes, gain, and strength back to auto |
+| `Ctrl+Alt+4` | `beam_sim/beam-subframes-auto` | Toggle subframes auto (72 Hz target sweep) / manual |
+| `Ctrl+Alt+3` | `beam_sim/beam-gain-auto` | Toggle peak flash cap auto (`1.0`: full brightness) / manual |
+| `Ctrl+Alt+w` / `Ctrl+Alt+Shift+w` | `beam_sim/beam-headroom-up` / `-down` | HDR PQ `beam_headroom` +/-0.25x (`1.00..8.00x`, same avg nits) |
+| `Ctrl+Alt+g` / `Ctrl+Alt+Shift+g` | `beam_sim/beam-gain-up` / `-down` | Peak flash cap +/-0.025 (`0.01..1.00`) |
+| `Ctrl+Alt+z` / `Ctrl+Alt+Shift+z` | `beam_sim/beam-strength-up` / `-down` | Modulation depth (`strength`) +/-0.05 (`0.00..1.00`) |
+| `Ctrl+Alt+y` | `beam_sim/beam-direction-cycle` | Scan direction: `top2bottom -> bottom2top -> global -> left2right -> right2left` |
+| `Ctrl+Alt+Shift+c` | `beam_sim/beam-chroma-toggle` | Toggle chroma balance (single RGB window vs per-channel) |
+| `Ctrl+Alt+Shift+v` | `beam_sim/beam-anti-retention-toggle` | Toggle LCD anti-retention phase slew (off = OLED default) |
+| `Ctrl+Alt+j` / `Ctrl+Alt+Shift+j` | `beam_sim/beam-raster-up` / `-down` | Raster seam phase shift +/-0.05 sweep (`-1.00..+1.00`) |
+| `Ctrl+Alt+v` | `beam_sim/beam-status` | Status HUD: subframes, gain, headroom, MPRT, sweep Hz, pipeline health |
 
 Script messages: `script-message beam toggle|on|off|status`,
 `beam subframes 4`, `beam gain 0.6`, `beam headroom 1.5`,

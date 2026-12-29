@@ -42,10 +42,10 @@ class VfgAndHwupTests(unittest.TestCase):
         # BUG-L1-01d: metadata-only shell releases NVDEC surfaces immediately
         self.assertIn("clone_meta_shell", vfg_c)
 
-        # BUG-L1-09: EOF flushes held frame in timestep mode; mode rebuild preserves prev
+        # BUG-L1-09: EOF flushes held frame in timestep mode; mode rebuild preserves staged_cur zero-copy
         self.assertIn("if (frame.type == MP_FRAME_EOF)", vfg_c)
         self.assertIn("p->eof_pending = true;", vfg_c)
-        self.assertIn("saved_prev", vfg_c)
+        self.assertIn("keep_staged = geom_same && p->have_prev && p->staged_cur != NULL;", vfg_c)
 
         # SOTA-L1-03 & SOTA-L1-04
         self.assertIn('"scene-cut"', vfg_c)

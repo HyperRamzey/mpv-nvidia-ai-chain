@@ -38,10 +38,11 @@ class LoaderTests(unittest.TestCase):
     def test_static_headers_and_transitive_preloads_present(self):
         hdr = extract_new_file("video/filter/vfx_loader.h")
         src = extract_new_file("video/filter/vfx_loader.c")
-        # DEAD-L1-04 / DEAD-L1-05: no leaked globals or dead macros in header
+        # DEAD-L1-04 / DEAD-L1-05 / DEAD-P1-01: no leaked globals, dead macros, or dead vfx_is_loaded
         self.assertNotIn("g_vfx_lib", hdr)
         self.assertNotIn("g_nvcv_lib", hdr)
         self.assertNotIn("NVCV_PLANAR", hdr)
+        self.assertNotIn("vfx_is_loaded", hdr)
         # BUG-L1-05: RTLD_LOCAL, Linux NV_VIDEO_EFFECTS_PATH, runtime preloads
         self.assertNotIn("RTLD_GLOBAL", src)
         self.assertIn("libnvngxruntime.so", src)
@@ -101,7 +102,8 @@ int main(void) {{
         void *result = 0;
         if (pthread_join(threads[i], &result) || result) return 3;
     }}
-    if (vfx_is_loaded()) return 4;
+    // Verify failed load left all exported VFX/NVCV function pointers NULL
+    if (pfn_NvVFX_CreateEffect != 0 || pfn_NvVFX_Run != 0 || pfn_NvCVImage_Init != 0) return 4;
     // Verify failed loads did not leave libVideoFX.so / libNVCVImage.so leaked in process
     if (dlopen("{sdk}/libVideoFX.so", RTLD_LAZY | RTLD_NOLOAD) != 0) return 5;
     if (dlopen("{sdk}/libNVCVImage.so", RTLD_LAZY | RTLD_NOLOAD) != 0) return 6;

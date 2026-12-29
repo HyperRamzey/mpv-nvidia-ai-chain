@@ -94,7 +94,7 @@ done
 export CUDA_HOME="$cuda_home" CUDA_PATH="$cuda_home"
 export LIBRARY_PATH="$cuda_home/lib64${LIBRARY_PATH:+:$LIBRARY_PATH}"
 export LD_LIBRARY_PATH="$cuda_home/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export CFLAGS="${CFLAGS:--O2 -pipe}"
+export CFLAGS="${CFLAGS:--O3 -pipe}"
 export CXXFLAGS="${CXXFLAGS:-$CFLAGS}"
 export LDFLAGS="-Wl,-O1,--as-needed,-z,relro,-z,now -L$cuda_home/lib64${LDFLAGS:+ $LDFLAGS}"
 msg "CUDA headers: $cuda_home/include (stub: $cuda_stub)"
@@ -106,17 +106,34 @@ msg "CUDA headers: $cuda_home/include (stub: $cuda_stub)"
 source "$root/PKGBUILD"
 pkgname=mpv-dovi-vfx
 
+host_nasm_ok=0
+if command -v nasm >/dev/null 2>&1; then
+    host_nasm_ver=$(nasm -v 2>/dev/null | sed -n 's/^NASM version \([0-9][0-9.]*\).*/\1/p')
+    if [ -n "$host_nasm_ver" ] \
+        && [ "$(printf '%s\n2.15\n' "$host_nasm_ver" | sort -V | head -1)" = "2.15" ]; then
+        host_nasm_ok=1
+    fi
+fi
+
 fetch_git() {
-    local url=$1 sha=$2 dir=$3 full=${4:-0}
+    local url=$1 sha=$2 dir=$3 full=${4:-0} sparse_ffmpeg=${5:-0}
     if [ ! -d "$dir/.git" ]; then
         mkdir -p "$dir"
         git -C "$dir" init -q
         git -C "$dir" remote add origin "$url"
+        if [ "$sparse_ffmpeg" = 1 ]; then
+            git -C "$dir" sparse-checkout set --no-cone '/*' '!tests/ref/fate'
+        fi
     fi
     if ! git -C "$dir" cat-file -e "${sha}^{commit}" 2>/dev/null; then
         if [ "$full" = 1 ]; then
             git -C "$dir" fetch -q origin
             git -C "$dir" fetch -q origin "$sha" 2>/dev/null || true
+        elif [ "$sparse_ffmpeg" = 1 ]; then
+            git -C "$dir" fetch -q --depth=1 --filter=blob:none origin "$sha" 2>/dev/null \
+                || git -C "$dir" fetch -q --filter=blob:none origin \
+                     '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*' \
+                || git -C "$dir" fetch -q --filter=blob:none origin
         else
             git -C "$dir" fetch -q --depth=1 origin "$sha" 2>/dev/null \
                 || git -C "$dir" fetch -q --filter=blob:none origin \
@@ -145,14 +162,24 @@ for i in "${!source[@]}"; do
             name=$(basename "$url" .git)
             dir=$srcdir/$name
             msg "  git $url @ ${commit:0:12}"
+            full=0
+            sparse_ffmpeg=0
             case "$name" in
                 glad|fast_float|Vulkan-Headers) full=1 ;;
-                *) full=0 ;;
+                FFmpeg) sparse_ffmpeg=1 ;;
             esac
-            fetch_git "$url" "$commit" "$dir" "$full"
+            fetch_git "$url" "$commit" "$dir" "$full" "$sparse_ffmpeg"
             ;;
         http*://*)
             file=$srcdir/$(basename "$src_path")
+            case "$(basename "$src_path")" in
+                nasm-*.tar.xz)
+                    if [ "$host_nasm_ok" = 1 ]; then
+                        msg "  skip $(basename "$src_path") (using host nasm $host_nasm_ver)"
+                        continue
+                    fi
+                    ;;
+            esac
             [ -f "$file" ] || curl -fL --retry 3 --retry-delay 2 -o "$file" "$src_path"
             [ "$sum" = SKIP ] || echo "$sum  $file" | sha256sum -c -
             case "$file" in
@@ -212,7 +239,7 @@ if [ ! -f "$prefix/lib/pkgconfig/wayland-client.pc" ]; then
     fi
     msg "Building wayland $wayland_ver"
     meson setup "$wayland_dir/build" "$wayland_dir" \
-        --prefix="$prefix" --libdir=lib --buildtype=plain \
+        --prefix="$prefix" --libdir=lib --buildtype=plain -Db_ndebug=true \
         -Ddocumentation=false -Dtests=false -Ddtd_validation=false
     meson compile -C "$wayland_dir/build"
     meson install -C "$wayland_dir/build"

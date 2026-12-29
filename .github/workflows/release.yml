@@ -39,7 +39,7 @@ jobs:
       - name: Prepare container
         run: |
           set -euo pipefail
-          pacman -Syu --noconfirm --needed git sudo ccache
+          pacman -Syu --noconfirm --needed git sudo ccache mold nasm
           sed -i 's/!ccache/ccache/' /etc/makepkg.conf
           grep -Eq 'BUILDENV=.*\bccache\b' /etc/makepkg.conf
           df -h / | tail -1
@@ -48,9 +48,9 @@ jobs:
         uses: actions/cache@v6
         with:
           path: .ccache
-          key: ccache-${{ hashFiles('PKGBUILD', 'vfx-filters.patch') }}
+          key: ccache-arch-${{ hashFiles('PKGBUILD', 'vfx-filters.patch') }}
           restore-keys: |
-            ccache-
+            ccache-arch-
 
       - name: Create builder
         run: |
@@ -59,7 +59,7 @@ jobs:
           echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
           mkdir -p .ccache
           chown -R builder:builder "$GITHUB_WORKSPACE"
-          su builder -c "CCACHE_DIR='$GITHUB_WORKSPACE/.ccache' ccache -M 1G"
+          su builder -c "CCACHE_DIR='$GITHUB_WORKSPACE/.ccache' ccache -M 2G"
 
       - name: Install build dependencies
         run: |
@@ -73,7 +73,14 @@ jobs:
           set -euo pipefail
           su builder -c "cd '$GITHUB_WORKSPACE' && \
             CCACHE_DIR='$GITHUB_WORKSPACE/.ccache' \
-            makepkg -f --nodeps --check --noconfirm"
+            CCACHE_COMPRESS=1 \
+            CCACHE_MAXSIZE=2G \
+            CCACHE_BASEDIR='$GITHUB_WORKSPACE' \
+            CCACHE_NOHASHDIR=1 \
+            CCACHE_COMPILERCHECK=content \
+            CCACHE_SLOPPINESS=time_macros,locale \
+            makepkg -f --nodeps --check --noconfirm && \
+            CCACHE_DIR='$GITHUB_WORKSPACE/.ccache' ccache -s"
 
       - name: Collect assets
         run: |
@@ -145,20 +152,43 @@ jobs:
           \`LICENSE-NVIDIA-NVRTC.txt\`). NVIDIA Maxine VFX SDK DLLs are loaded at
           runtime from \`vsr-player\\\` or \`NV_VIDEO_EFFECTS_PATH\`.
 
-          ### Key Shortcuts (Desktop-Safe)
+          ### RMB GUI Cascading Dropdown Menu (\`AI Video (VF&X) ▸\`)
+
+          Right-click anywhere on the video (\`MBTN_RIGHT\`), or press \`g-x\`
+          (60% keyboard chord), \`MENU\`, or \`Shift+F10\` to open mpv's built-in
+          context menu with the integrated **\`AI Video (VF&X) ▸\`** submenu
+          (OSD cascading dropdown on Linux Wayland/X11; native Win32 \`HMENU\` on
+          Windows 11). Automatically hidden under \`--no-config\`; in plain
+          \`mpv\` without \`ai.conf\`, CUDA filter items gray out cleanly while
+          \`CRT Beam Simulator ▸\` and \`HUD & Status ▸\` remain active.
+
+          ### Key Shortcuts (Conflict-Free Across Stock mpv, KDE, GNOME, Win11 & NVIDIA App)
 
           | Key | Binding | Effect |
           | --- | --- | --- |
+          | \`MBTN_RIGHT\` / \`g-x\` / \`MENU\` / \`Shift+F10\` | \`select/context-menu\` | Open RMB \`AI Video (VF&X)\` cascading menu |
           | \`Ctrl+Alt+n\` | \`nr_toggle/dlssnr-toggle\` | Toggle DLSS 5 NR |
+          | \`Ctrl+Alt+1\` / \`2\` / \`0\` / \`c\` | \`nr_toggle/dlssnr-on\` / \`-2pass\` / \`-off\` / \`-passes-cycle\` | Select or cycle NR passes |
+          | \`Ctrl+Alt+Shift+n\` | \`nr_toggle/dlssnr-force-off\` | Force NR off & stop helper |
           | \`Ctrl+Alt+p\` | \`nr_toggle/dlssnr-profile-cycle\` | Cycle NR profile |
-          | \`Ctrl+Alt+f\` | \`nr_toggle/vfg-toggle\` | Toggle Frame Gen (VFG) |
-          | \`Ctrl+Alt+q\` | \`vfg_sync/truehdr-toggle\` | Toggle TrueHDR |
-          | \`Ctrl+Alt+h\` | \`nr_toggle/dlssnr-status\` | DLSS 5 HUD overlay |
-          | \`Ctrl+Alt+b\` | \`beam_sim/beam-toggle\` | Toggle CRT Beam Sim |
-          | \`Ctrl+Alt+Shift+b\` | \`beam_sim/beam-subframes-cycle\` | Cycle subframes |
-          | \`Ctrl+Alt+w / Shift+w\` | \`beam_sim/beam-headroom-up/down\` | HDR beam headroom |
-          | \`Ctrl+Alt+x / Shift+x\` | \`beam_sim/beam-strength-up/down\` | Beam modulation depth |
-          | \`Ctrl+Alt+v\` | \`beam_sim/beam-status\` | Beam HUD status |
+          | \`Ctrl+Alt+]\` / \`[\` (\`=\` / \`-\`) | \`nr_toggle/dlssnr-scale-up/down\` | Adjust NR work scale |
+          | \`Ctrl+Alt+i\` / \`Shift+i\` | \`nr_toggle/dlssnr-intensity-up/down\` | NR intensity (+/-0.05) |
+          | \`Ctrl+Alt+o\` / \`Shift+o\` | \`nr_toggle/dlssnr-localtone-up/down\` | NR local tone (+/-0.10) |
+          | \`Ctrl+Alt+e\` / \`Shift+e\` | \`nr_toggle/dlssnr-localstructure-up/down\` | NR local structure (+/-0.10) |
+          | \`Ctrl+Alt+x\` / \`Shift+x\` | \`nr_toggle/dlssnr-sharpness-up/down\` | NR sharpness (+/-0.10) |
+          | \`Ctrl+Alt+k\` / \`Shift+k\` | \`nr_toggle/dlssnr-skin-cycle\` / \`-automask-toggle\` | Skin protection / AutoMask |
+          | \`Ctrl+Alt+u\` / \`q\` | \`nr_toggle/vsr-scale-cycle\` / \`vsr-mode-cycle\` | Cycle VSR scale / mode |
+          | \`Ctrl+Alt+.\` / \`,\` | \`nr_toggle/vsr-strength-up/down\` | VSR strength (+/-0.10) |
+          | \`Ctrl+Alt+Shift+h\` / \`Shift+p\` | \`nr_toggle/truehdr-toggle\` / \`-lum-cycle\` | Toggle TrueHDR / peak nits |
+          | \`Ctrl+Alt+f\` / \`Shift+f\` / \`Shift+q\` | \`nr_toggle/vfg-toggle\` / \`-fps-cycle\` / \`-scenecut-toggle\` | Toggle VFG / multiplier / scene-cut |
+          | \`Ctrl+Alt+b\` / \`Shift+b\` | \`beam_sim/beam-toggle\` / \`-subframes-cycle\` | Toggle CRT Beam Sim / cycle subframes |
+          | \`Ctrl+Alt+r\` / \`4\` / \`3\` | \`beam_sim/beam-reset-auto\` / \`-subframes-auto\` / \`-gain-auto\` | Reset beam / subframes / gain to auto |
+          | \`Ctrl+Alt+w\` / \`Shift+w\` | \`beam_sim/beam-headroom-up/down\` | HDR PQ beam headroom (+/-0.25x) |
+          | \`Ctrl+Alt+g\` / \`Shift+g\` | \`beam_sim/beam-gain-up/down\` | Gain vs blur (+/-0.025) |
+          | \`Ctrl+Alt+z\` / \`Shift+z\` | \`beam_sim/beam-strength-up/down\` | Beam modulation depth (+/-0.05) |
+          | \`Ctrl+Alt+y\` / \`Shift+c\` / \`Shift+v\` | \`beam_sim/beam-direction-cycle\` / \`-chroma-toggle\` / \`-anti-retention-toggle\` | Scan direction / chroma / anti-retention |
+          | \`Ctrl+Alt+j\` / \`Shift+j\` | \`beam_sim/beam-raster-up/down\` | Raster seam phase (+/-0.05) |
+          | \`Ctrl+Alt+h\` / \`v\` | \`nr_toggle/dlssnr-status\` / \`beam_sim/beam-status\` | Unified AI HUD / Beam status |
 
           ### Verify
 
@@ -197,7 +227,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get install -y --no-install-recommends \
-            build-essential meson ninja-build pkg-config git curl ca-certificates \
+            build-essential ccache mold nasm meson ninja-build pkg-config git curl ca-certificates \
             python3-jinja2 python3-markupsafe \
             libvulkan-dev libshaderc-dev liblcms2-dev \
             libdav1d-dev libvpx-dev libssl-dev libxml2-dev \
@@ -217,6 +247,14 @@ jobs:
             libzstd-dev nvidia-cuda-toolkit
           df -h / | tail -1
 
+      - name: Restore ccache
+        uses: actions/cache@v6
+        with:
+          path: .ccache
+          key: ccache-deb-${{ hashFiles('PKGBUILD', 'vfx-filters.patch', 'packaging/deb/build-deb.sh') }}
+          restore-keys: |
+            ccache-deb-
+
       - name: Install Rust and prebuilt cargo-c 0.10.28
         run: |
           set -euo pipefail
@@ -234,10 +272,22 @@ jobs:
           cargo-cinstall --version
 
       - name: Build .deb
+        env:
+          CCACHE_COMPRESS: "1"
+          CCACHE_MAXSIZE: "2G"
+          CCACHE_NOHASHDIR: "1"
+          CCACHE_COMPILERCHECK: "content"
+          CCACHE_SLOPPINESS: "time_macros,locale"
         run: |
           set -euo pipefail
           source "$HOME/.cargo/env"
+          export CCACHE_DIR="$GITHUB_WORKSPACE/.ccache"
+          export CCACHE_BASEDIR="$GITHUB_WORKSPACE"
+          export PATH="/usr/lib/ccache:$PATH"
+          mkdir -p "$CCACHE_DIR"
+          ccache -M 2G
           packaging/deb/build-deb.sh
+          ccache -s
 
       - name: Upload .deb
         uses: actions/upload-artifact@v7
@@ -266,6 +316,8 @@ jobs:
           install: >-
             git curl unzip base-devel
             mingw-w64-ucrt-x86_64-toolchain
+            mingw-w64-ucrt-x86_64-lld
+            mingw-w64-ucrt-x86_64-ccache
             mingw-w64-ucrt-x86_64-meson
             mingw-w64-ucrt-x86_64-ninja
             mingw-w64-ucrt-x86_64-pkgconf
@@ -291,8 +343,30 @@ jobs:
             mingw-w64-ucrt-x86_64-libdvdnav
             mingw-w64-ucrt-x86_64-libdvdread
 
+      - name: Restore ccache
+        uses: actions/cache@v6
+        with:
+          path: .ccache
+          key: ccache-win-${{ hashFiles('PKGBUILD', 'vfx-filters.patch', 'packaging/win/build-win.sh') }}
+          restore-keys: |
+            ccache-win-
+
       - name: Build Windows portable zip
-        run: packaging/win/build-win.sh
+        env:
+          CCACHE_COMPRESS: "1"
+          CCACHE_MAXSIZE: "2G"
+          CCACHE_NOHASHDIR: "1"
+          CCACHE_COMPILERCHECK: "content"
+          CCACHE_SLOPPINESS: "time_macros,locale"
+        run: |
+          set -euo pipefail
+          ws_unix=$(cygpath -u "$GITHUB_WORKSPACE")
+          export CCACHE_DIR="$ws_unix/.ccache"
+          export CCACHE_BASEDIR="$ws_unix"
+          mkdir -p "$CCACHE_DIR"
+          ccache -M 2G
+          packaging/win/build-win.sh
+          ccache -s
 
       - name: Upload Windows bundle
         uses: actions/upload-artifact@v7

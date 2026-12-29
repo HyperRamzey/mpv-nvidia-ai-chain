@@ -9,8 +9,9 @@ NOTE: mpv-dovi-vfx-git carries five CUDA/VFX filters that dlopen() the NVIDIA
         vfg      NVIDIA VideoFrameGeneration (frame interpolation + scene-cut)
         dlssnr   DLSS 5 Neural Render (NGX feature 18, via dlssnr-helper)
 
-      Turnkey launcher:
+      Turnkey launcher & GUI menu:
         mpv-ai <file>
+        Right-click (or g-x / MENU / Shift+F10) -> AI Video (VF&X)
 
       Plain `mpv` stays untouched; `mpv-ai` loads `/usr/share/mpv-dovi-vfx/ai.conf`
       (or `~/.config/mpv/ai.conf` if present), the bundled Lua controllers, and

@@ -47,12 +47,18 @@ jobs:
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y -qq lua5.1 luajit glslc
+          for req in tests/test_cuda_perf.py tests/test_keybinds.py \
+                     tests/test_find_deps.py tests/test_tools.py \
+                     tests/menu-conf.lua; do
+            test -f "$req" || { echo "::error::missing required test $req"; exit 1; }
+          done
           python3 -m unittest discover -s tests -p 'test_*.py' -v
           for script in scripts/vfg-sync.lua scripts/beam-sim.lua scripts/nr-toggle.lua; do
             luac5.1 -p "$script"
             luajit -bl "$script" >/dev/null
           done
-          for test in tests/vfg-sync-refresh.lua tests/beam-sim.lua tests/nr-toggle.lua; do
+          for test in tests/vfg-sync-refresh.lua tests/beam-sim.lua \
+                      tests/nr-toggle.lua tests/menu-conf.lua; do
             lua5.1 "$test"
             luajit "$test"
           done
@@ -61,7 +67,7 @@ jobs:
         run: |
           set -euo pipefail
           shader=shaders/crt-beam-sim.glsl
-          known='//!(HOOK|BIND|PARAM|DESC|TYPE|MINIMUM|MAXIMUM)([[:space:]]|$)'
+          known='//!(HOOK|BIND|WHEN|PARAM|DESC|TYPE|MINIMUM|MAXIMUM)([[:space:]]|$)'
           stray="$(grep -n '//!' "$shader" | grep -vE "$known" || true)"
           if [ -n "$stray" ]; then
             echo "$stray"

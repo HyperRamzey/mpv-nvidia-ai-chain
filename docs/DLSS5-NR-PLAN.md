@@ -1,11 +1,12 @@
 # DLSS 5 NR (NGX feature 18) for mpv — design of record
 
-Status: **implemented, packaged and installed.** `vf_dlssnr` ships in
-`mpv-dovi-vfx-git 0.41.0_1275_g488fec0789-6` alongside `vf_vsr`, `vf_truehdr`,
-`vf_vfg` and `vf_hwup`; `~/.config/mpv/ai.conf` is the shipped profile set.
-Sections 1–3 are the design as researched; §4–§7 are what actually got built and
-what it measured. Every number below is measured on this machine unless marked
-otherwise.
+Status: **implemented, packaged and installed (r15).** `vf_dlssnr` ships in
+`mpv-dovi-vfx-git 0.42.0_314_gec8b33a694-15` alongside `vf_vsr`, `vf_truehdr`,
+`vf_vfg`, and `vf_hwup`; `/usr/share/mpv-dovi-vfx/ai.conf` is the shipped
+turnkey profile (with `~/.config/mpv/ai.conf` user override). Sections 1–3 are
+the original design as researched; §4–§7 cover the current r15 pipeline plus
+preserved historical bring-up measurements. Every number below was measured on
+this machine unless marked otherwise.
 
 Target: 2160p Dolby Vision P7 FEL (`/mnt/aosp/upscale/Charles_DV7.mkv`), RTX 5070,
 NVIDIA 615.78.08, 2560×1440 panel.
@@ -171,7 +172,7 @@ Filter options on `vf_dlssnr` (the real list, from `vf_opts_fields`):
 | `style` `intensity` `localtone` `localstructure` `skin` `sharpness` `automask` `preset` | NeuralScreen ranges | −1000 / sentinel | per-setting override; sentinel = take it from `profile` |
 | `override2` `override3` `override4` | `key=val;key=val` string | unset | per-pass override, e.g. `override2=localtone=0` |
 | `work_scale` | 0.25–1.0 | 0.5 | "internal scaling": the proxy is this fraction of the panel-res anchor |
-| `size` | panel \| native | panel | `panel` = latch to display size, **shrink only**; `native` = whatever the filter receives |
+| `size` | cap \| panel \| native | cap | `cap` = shrink-only panel cap even when `passes=0` (4K->1440p pre-VFG on 1440p panels, native 4K on 4K panels, native 1080p into `@vsr`); `panel` = shrink to display when `passes>0`; `native` = always keep incoming size |
 | `filter` | mitchell catmull bilinear | mitchell | residual upscale kernel (was hardcoded Catmull-Rom before) |
 | `detail` `guard` | 0–4 / 0–1 | 1.0 / 0.25 | residual gain / clipping guard |
 | `blackgate` | 0–64 | 8 | fade the residual out below N proxy codes (see §6) |
@@ -319,17 +320,30 @@ auto` round-trip. An explicit 2/3/4 keeps the old gate semantics exactly.
   `DOLBYVISION`. Any filter that rebuilds a frame in RGB must set `no_dovi` +
   `no_enhancement_layer`, or libplacebo applies a DoVi reshape to RGB pixels.
 
-### Shipped profile (`ai.conf`)
+### Shipped profile (`ai.conf`, r15)
 
 One unified `[ai]` profile (`vo=gpu-next`, `gpu-api=vulkan`, `hwdec=nvdec`,
-`hwdec-extra-frames=9`) with explicit labels on every filter:
-`@hwup:hwup,@dlssnr:dlssnr:passes=0:profile=cinematic:work_scale=0.5:size=panel,@vsr:vsr:scale=auto,@truehdr:truehdr:enable=no:luminance=650,@vfg:vfg:fps=auto:max-fps=0:auto-max=5:auto-cap=144`.
+`hwdec-extra-frames=9`, `swapchain-depth=3`, `dither=fruit`, `dither-depth=10`)
+with explicit labels on every filter:
+`@hwup:hwup,@dlssnr:dlssnr:passes=0:profile=cinematic:work_scale=0.5:size=cap,@vsr:vsr:scale=auto,@truehdr:truehdr:enable=no:luminance=630,@vfg:vfg:fps=auto:max-fps=0:auto-max=5:auto-cap=144`.
 
-- `vf_dlssnr` uses pooled CUDA output buffers (`mp_cuda_buf_pool` in
-  `cuda_shared.c`), native `sm_XX` CUBIN compilation + disk cache, 1-LSB IGN
-  dithering, SHM v20 zeroing of `SHM_LAYER_PROXY_SEQ`/`SHM_LAYER_ANSWER_SEQ`,
-  full SHM defaults, wrap-safe sequence resync, and frame-1 `SHM_QUIT` /
-  `SHM_HELPER_STATE` fast-fail.
+- **`size=cap` pre-VFG panel cap**: keeps `<= panel` video (e.g. 1080p) native
+  straight into `@vsr:vsr:scale=auto` and keeps 4K native on 4K panels, while
+  linearly downscaling 4K -> 1440p before `@vfg` on 1440p panels even when
+  `passes=0` (sustaining 240 fps instead of hitting the ~150 fps 4K VFG wall).
+- **Zero-sync shared CUDA stream & kernel speedups**: shares one blocking
+  `CU_STREAM_DEFAULT` on `mp_cuda_ctx_ref` with all downstream filters and
+  `hwdec_cuda` (eliminating per-stage `cuStreamSynchronize` bubbles), uses
+  pooled `AVBufferPool` outputs, 1:1 pointer aliasing (no wasted `lin_native ->
+  lin_anchor` copy), `half4` / fused pre/post kernels, folded Mitchell
+  reciprocals, 256-entry `__constant__` sRGB byte LUT, pinned
+  `cuMemHostRegister` SHM + adaptive low-latency IPC wakeup, native `sm_XX`
+  CUBIN disk cache, 1-LSB IGN dithering, SHM v20 zeroing of
+  `SHM_LAYER_PROXY_SEQ`/`SHM_LAYER_ANSWER_SEQ`, wrap-safe sequence resync, and
+  frame-1 `SHM_QUIT` / `SHM_HELPER_STATE` fast-fail.
+- **Control**: conflict-free 60% hotkeys (`Ctrl+Alt+n/1/2/c/0/p/i/o/e/x/k`, see
+  `input.conf`) and native RMB cascading menu (`AI Video (VF&X) -> DLSS 5
+  Neural Render`).
 - `vf_vfg` drops input frames into metadata-only shells right after staging,
   eliminating the historical quit-time `num_dr_buffers == 0` assertion.
 

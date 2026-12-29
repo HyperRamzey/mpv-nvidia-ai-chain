@@ -94,7 +94,7 @@ def check_pkgbuild(path):
     text = read_text(path)
 
     sources = array(text, "source")
-    sums = [s for s, _ in array(text, "sha256sums")]
+    sums = [entry[0] for entry in array(text, "sha256sums")]
     if len(sources) != len(sums):
         sys.exit(
             "check_pkgbuild_sums: source=() and sha256sums=() differ in "
@@ -117,7 +117,11 @@ def check_pkgbuild(path):
         got = sha256_of(fpath)
         checked += 1
         if got != want:
-            print(f"  {src}: FAILED\n    expected {want}\n    actual   {got}")
+            print(
+                f"  {src} (line {line}): FAILED\n"
+                f"    expected {want}\n"
+                f"    actual   {got}"
+            )
             failed += 1
         else:
             print(f"  {src}: Passed")

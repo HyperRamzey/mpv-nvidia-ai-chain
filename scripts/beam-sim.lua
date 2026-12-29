@@ -3,7 +3,8 @@
 -- Drives shaders/crt-beam-sim.glsl (HOOK OUTPUT) with live glsl-shader-opts,
 -- float-timestep VFG pacing (display_hz / subframes), automatic output space
 -- detection (SDR / PQ / HLG / scRGB + limited/full range + SDR gamma),
--- delayed-present ducking, and lazy observers (zero idle overhead when OFF).
+-- 10 Hz drop-counter ducking (zero MP_EVENT_TICK observers), event-driven vf
+-- caching, and reactive user-data/ai/beam state for the RMB context menu.
 
 local mp = _G.mp or require "mp"
 
@@ -22,12 +23,14 @@ local MIN_SWEEP_HZ = 48
 local MAX_AUTO_SUBFRAMES = 32
 local MID_LINEAR = 0.216
 local TARGET_SWEEP_HZ = 72
+local AUTO_GAIN = 1.0
 
 local state = {
     on             = false,
     subframes      = 4.0,
     subframes_auto = true,
-    gain_vs_blur   = 1.0,
+    gain_vs_blur   = AUTO_GAIN,
+    gain_auto      = true,
     beam_headroom  = 1.0,
     chroma_balance = 1,
     strength       = 1.0,
@@ -67,6 +70,8 @@ local DUCK_HOLD_SEC      = 1.0
 local DUCK_FADE_DOWN_SEC = 0.10
 local DUCK_FADE_UP_SEC   = 0.40
 local DUCK_TICK_SEC      = 0.05
+local POLL_TICK_SEC      = 0.10
+local AUTOTUNE_EVERY     = 10
 
 local function clamp(v, lo, hi)
     if v < lo then return lo end
@@ -87,6 +92,26 @@ local function prop_number(name, default)
     if type(v) == "number" then return v end
     v = tonumber(v)
     return (type(v) == "number") and v or default
+end
+
+-- Publish reactive hyphenated menu state for etc/menu.conf (select.lua p[]
+-- rewrites underscores to hyphens, so every key uses hyphens exclusively).
+local function publish_menu_state()
+    if type(mp.set_property_native) ~= "function" then return end
+    mp.set_property_native("user-data/ai/loaded", true)
+    mp.set_property_native("user-data/ai/beam", {
+        ["on"]             = state.on,
+        ["subframes"]      = state.subframes,
+        ["subframes-auto"] = state.subframes_auto,
+        ["direction"]      = state.scan_direction,
+        ["headroom-x100"]  = math.floor((state.beam_headroom or 1.0) * 100 + 0.5),
+        ["strength-auto"]  = state.strength_auto,
+        ["strength-pct"]   = math.floor((state.strength or 1.0) * 100 + 0.5),
+        ["gain-auto"]      = state.gain_auto,
+        ["chroma-balance"] = (state.chroma_balance or 1) == 1,
+        ["anti-retention"] = (state.anti_retention or 0) == 1,
+        ["autotune"]       = state.autotune ~= false,
+    })
 end
 
 -- Effective peak flash ceiling (normalised to display peak = 1.0).
@@ -292,19 +317,23 @@ local function status_line(refresh, fps)
         transfer_summary(state))
 end
 
--- Crisp non-clobbering ASS OSD overlay card (falls back to mp.osd_message in
--- minimal environments / unit tests without create_osd_overlay).
+-- Dirty-checked ASS OSD overlay card: vo_gpu_next caches pl_tex by change_id
+-- (0 CPU raster / 0 GPU upload per frame while data is unchanged).
 local ass_overlay = nil
 local ass_timer = nil
+local ass_visible = false
+local ass_last_data = nil
 
 local function hide_osd_card()
     if ass_timer then
         ass_timer:kill()
         ass_timer = nil
     end
-    if ass_overlay then
+    if ass_overlay and ass_visible then
         ass_overlay:remove()
     end
+    ass_visible = false
+    ass_last_data = nil
 end
 
 local function ass_escape(s)
@@ -319,8 +348,13 @@ local function osd(text, secs)
         end
         if ass_overlay then
             local style = "{\\an7\\pos(24,24)\\fs18\\bord2\\shad1\\1c&HFFFFFF&\\3c&H141414&\\4c&H80000000&}"
-            ass_overlay.data = style .. ass_escape(text)
-            ass_overlay:update()
+            local new_data = style .. ass_escape(text)
+            if not ass_visible or ass_last_data ~= new_data then
+                ass_overlay.data = new_data
+                ass_overlay:update()
+                ass_visible = true
+                ass_last_data = new_data
+            end
             if ass_timer then ass_timer:kill() end
             ass_timer = mp.add_timeout(dur, hide_osd_card)
             return
@@ -466,10 +500,63 @@ local function apply_opts()
     end
 end
 
--- Delayed-present ducking
+-- Event-driven vf cache (zero mp.get_property_native("vf") polling per second).
+local vf_cache_valid = false
+local cached_vfg_entry = nil
+
+local function extract_vfg_from_table(vf)
+    for _, entry in ipairs(vf) do
+        if (entry.name == "vfg" or entry.label == "vfg") and entry.enabled ~= false then
+            return entry
+        end
+    end
+    return nil
+end
+
+local function extract_vfg_from_string(chain)
+    for item in chain:gmatch("[^,]+") do
+        if item:sub(1, 1) ~= "!" then
+            local label = item:match("^@([^:]+):")
+            local body = item:gsub("^@[^:]+:", "")
+            if body == "vfg" or body:sub(1, 4) == "vfg:" or body:sub(1, 4) == "vfg=" then
+                return { name = "vfg", label = label or "vfg", chain = item }
+            end
+        end
+    end
+    return nil
+end
+
+local function update_vf_cache(vf)
+    if type(vf) == "table" then
+        cached_vfg_entry = extract_vfg_from_table(vf)
+        vf_cache_valid = true
+        return cached_vfg_entry
+    end
+    local native = (type(mp.get_property_native) == "function")
+                   and mp.get_property_native("vf", nil) or nil
+    if type(native) == "table" then
+        cached_vfg_entry = extract_vfg_from_table(native)
+    else
+        cached_vfg_entry = extract_vfg_from_string(mp.get_property("vf", "") or "")
+    end
+    vf_cache_valid = true
+    return cached_vfg_entry
+end
+
+local function vfg_entry()
+    if vf_cache_valid then
+        return cached_vfg_entry
+    end
+    return update_vf_cache(nil)
+end
+
+-- Delayed-present ducking & 10 Hz active poll timer (zero MP_EVENT_TICK).
 local duck_timer = nil
-local autotune_timer = nil
+local active_timer = nil
+local poll_ticks = 0
 local observers_attached = false
+local video_change_timer = nil
+local video_change_pending = false
 local last_drop = {}
 
 local function duck_tick()
@@ -509,10 +596,19 @@ local function on_drop_counter(name, value)
     ensure_duck_timer()
 end
 
+local function poll_drops()
+    if not state.on or not state.autotune then return end
+    on_drop_counter("vo-delayed-frame-count", mp.get_property_number("vo-delayed-frame-count", nil))
+    on_drop_counter("frame-drop-count", mp.get_property_number("frame-drop-count", nil))
+end
+
 local function recompute()
     local refresh, fps = refresh_hz(), render_fps()
     if state.subframes_auto then
         state.subframes = subframes_for(refresh, state.sweep_hz)
+    end
+    if state.gain_auto then
+        state.gain_vs_blur = AUTO_GAIN
     end
     if state.strength_auto then
         local sweep = (type(refresh) == "number" and refresh > 0)
@@ -538,27 +634,6 @@ local function restore_property(name)
     end
 end
 
-local function vfg_entry()
-    local vf = (type(mp.get_property_native) == "function")
-               and mp.get_property_native("vf", nil) or nil
-    if type(vf) == "table" then
-        for _, entry in ipairs(vf) do
-            if entry.name == "vfg" and entry.enabled ~= false then return entry end
-        end
-        return nil
-    end
-    local chain = mp.get_property("vf", "") or ""
-    for item in chain:gmatch("[^,]+") do
-        if item:sub(1, 1) ~= "!" then
-            local body = item:gsub("^@[^:]+:", "")
-            if body == "vfg" or body:sub(1, 4) == "vfg:" or body:sub(1, 4) == "vfg=" then
-                return { name = "vfg", chain = item }
-            end
-        end
-    end
-    return nil
-end
-
 local function configured_vfg_out_fps()
     local entry = vfg_entry()
     if not entry then return "0" end
@@ -574,7 +649,8 @@ end
 -- Point VFG at display/subframes fps (float timestep mode) and lazily capture
 -- saved.vfg_out_fps whenever it is nil (covers early enable and vfg-toggle).
 local function retarget_vfg(refresh, k)
-    if vfg_user_off or not vfg_entry() then return false end
+    local entry = vfg_entry()
+    if vfg_user_off or not entry then return false end
     if type(refresh) ~= "number" or refresh < 20 or not k or k < MIN_SUBFRAMES then
         return false
     end
@@ -585,7 +661,7 @@ local function retarget_vfg(refresh, k)
     local target_str = string.format("%.17g", target)
     if target_str ~= last_vfg_out_fps then
         last_vfg_out_fps = target_str
-        mp.commandv("vf-command", "vfg", "out-fps", target_str)
+        mp.commandv("vf-command", entry.label or entry.name or "vfg", "out-fps", target_str)
     end
     return true
 end
@@ -626,6 +702,7 @@ local function autotune_tick()
             state.display_bad = 0
             last_vfg_out_fps = nil
             apply_targets(display)
+            publish_menu_state()
             return
         end
     end
@@ -647,6 +724,16 @@ local function autotune_tick()
     state.sync_last = t
     last_vfg_out_fps = nil
     retarget_vfg(display, k)
+end
+
+local function active_poll_tick()
+    if not state.on then return end
+    poll_drops()
+    poll_ticks = poll_ticks + 1
+    if poll_ticks >= AUTOTUNE_EVERY then
+        poll_ticks = 0
+        autotune_tick()
+    end
 end
 
 local function sync_temporal_dither()
@@ -705,8 +792,17 @@ local function ensure_subframes_rendered()
     sync_temporal_dither()
 end
 
+local function cancel_pending_video_change()
+    if video_change_timer then
+        video_change_timer:kill()
+        video_change_timer = nil
+    end
+    video_change_pending = false
+end
+
 -- Dynamic observers (attached ONLY while Beam is enabled -> zero idle overhead).
-local function on_video_change()
+local function flush_video_change()
+    cancel_pending_video_change()
     if not state.on then return end
     state.sync_bad = 0
     state.sync_attempts = 0
@@ -719,6 +815,14 @@ local function on_video_change()
     ensure_subframes_rendered()
     recompute()
     apply_targets()
+    publish_menu_state()
+end
+
+-- Coalesce burst property notifications (file open / HDR reconfig) into one microtask.
+local function schedule_video_change()
+    if not state.on or video_change_pending then return end
+    video_change_pending = true
+    video_change_timer = mp.add_timeout(0, flush_video_change)
 end
 
 local function on_guarded_property()
@@ -726,47 +830,46 @@ local function on_guarded_property()
     ensure_subframes_rendered()
 end
 
-local function on_vo_delayed(_, value)
-    on_drop_counter("vo-delayed-frame-count", value)
-end
-
-local function on_frame_drop(_, value)
-    on_drop_counter("frame-drop-count", value)
+local function on_vf_change(_, vf)
+    update_vf_cache(vf)
 end
 
 local function attach_observers()
     if observers_attached then return end
     observers_attached = true
-    mp.observe_property("video-target-params/gamma", "string", on_video_change)
-    mp.observe_property("video-target-params/max-luma", "number", on_video_change)
-    mp.observe_property("video-target-params/colorlevels", "string", on_video_change)
-    mp.observe_property("video-out-params/gamma", "string", on_video_change)
-    mp.observe_property("video-out-params/colorlevels", "string", on_video_change)
-    mp.observe_property("display-fps", "number", on_video_change)
+    poll_ticks = 0
+    update_vf_cache(nil)
+    mp.observe_property("video-target-params/gamma", "string", schedule_video_change)
+    mp.observe_property("video-target-params/max-luma", "number", schedule_video_change)
+    mp.observe_property("video-target-params/colorlevels", "string", schedule_video_change)
+    mp.observe_property("video-out-params/gamma", "string", schedule_video_change)
+    mp.observe_property("video-out-params/colorlevels", "string", schedule_video_change)
+    mp.observe_property("display-fps", "number", schedule_video_change)
     mp.observe_property("blend-subtitles", "string", on_guarded_property)
     mp.observe_property("hdr-compute-peak", "string", on_guarded_property)
     mp.observe_property("video-sync", "string", on_guarded_property)
     mp.observe_property("interpolation", "string", on_guarded_property)
     mp.observe_property("tscale", "string", on_guarded_property)
-    mp.observe_property("vo-delayed-frame-count", "number", on_vo_delayed)
-    mp.observe_property("frame-drop-count", "number", on_frame_drop)
-    if not autotune_timer then
-        autotune_timer = mp.add_periodic_timer(1.0, autotune_tick)
+    mp.observe_property("vf", "native", on_vf_change)
+    if not active_timer then
+        active_timer = mp.add_periodic_timer(POLL_TICK_SEC, active_poll_tick)
     end
 end
 
 local function detach_observers()
     if not observers_attached then return end
     observers_attached = false
-    if autotune_timer then
-        autotune_timer:kill()
-        autotune_timer = nil
+    cancel_pending_video_change()
+    vf_cache_valid = false
+    cached_vfg_entry = nil
+    if active_timer then
+        active_timer:kill()
+        active_timer = nil
     end
     if type(mp.unobserve_property) == "function" then
-        mp.unobserve_property(on_video_change)
+        mp.unobserve_property(schedule_video_change)
         mp.unobserve_property(on_guarded_property)
-        mp.unobserve_property(on_vo_delayed)
-        mp.unobserve_property(on_frame_drop)
+        mp.unobserve_property(on_vf_change)
     end
 end
 
@@ -786,6 +889,7 @@ local function enable()
     }
 
     saved_beam_opts = capture_user_beam_opts(mp.get_property("glsl-shader-opts", ""))
+    update_vf_cache(nil)
     if not vfg_user_off and vfg_entry() and saved.vfg_out_fps == nil then
         saved.vfg_out_fps = configured_vfg_out_fps()
     end
@@ -802,6 +906,7 @@ local function enable()
     if retargeted and refresh and state.subframes and state.subframes >= MIN_SUBFRAMES then
         fps = refresh / state.subframes
     end
+    publish_menu_state()
 
     local text = status_line(refresh, fps)
     if not refresh then
@@ -816,6 +921,7 @@ end
 
 local function disable()
     if not state.on then return end
+    local vfg = vfg_entry()
     state.on = false
     detach_observers()
     if duck_timer then duck_timer:kill(); duck_timer = nil end
@@ -848,11 +954,12 @@ local function disable()
     restore_property("blend-subtitles")
     restore_property("temporal-dither")
     restore_property("vo")
-    if saved.vfg_out_fps and vfg_entry() then
-        mp.commandv("vf-command", "vfg", "out-fps", saved.vfg_out_fps)
+    if saved.vfg_out_fps and vfg then
+        mp.commandv("vf-command", vfg.label or vfg.name or "vfg", "out-fps", saved.vfg_out_fps)
     end
     saved = {}
     last_vfg_out_fps = nil
+    publish_menu_state()
     osd("Beam OFF", 1.5)
 end
 
@@ -869,6 +976,7 @@ local function tuned(message, retarget)
             apply_opts()
         end
     end
+    publish_menu_state()
     osd(message .. "\n" .. status_line(refresh_hz(), render_fps()), 2.5)
 end
 
@@ -906,7 +1014,26 @@ local function toggle_subframes_auto()
     tuned("Beam subframes: " .. (state.subframes_auto and "auto" or "manual"), true)
 end
 
+local function toggle_gain_auto()
+    state.gain_auto = not state.gain_auto
+    if state.gain_auto then
+        state.gain_vs_blur = AUTO_GAIN
+    end
+    tuned(string.format("Beam gain vs blur: %.3f (%s)",
+        state.gain_vs_blur, state.gain_auto and "auto" or "manual"))
+end
+
+local function reset_auto()
+    state.subframes_auto = true
+    state.gain_auto = true
+    state.gain_vs_blur = AUTO_GAIN
+    state.strength_auto = true
+    recompute()
+    tuned("Beam: subframes, gain, and strength reset to auto", true)
+end
+
 local function adjust_gain(delta)
+    state.gain_auto = false
     state.gain_vs_blur = clamp(state.gain_vs_blur + delta, 0.01, 1.0)
     tuned(string.format("Beam gain vs blur: %.3f", state.gain_vs_blur))
 end
@@ -949,6 +1076,26 @@ local function toggle_anti_retention()
     tuned("Beam anti-retention: " .. (state.anti_retention == 1 and "on (LCD)" or "off (OLED)"))
 end
 
+local function set_autotune(enabled)
+    state.autotune = enabled == true
+    if not state.autotune then
+        if duck_timer then duck_timer:kill(); duck_timer = nil end
+        state.duck = 0.0
+        state.duck_until = 0.0
+        state.sync_bad = 0
+        state.sync_attempts = 0
+        state.sync_last = nil
+        state.display_bad = 0
+        if state.on then apply_opts() end
+    end
+    publish_menu_state()
+    osd(state.autotune and "Beam autotune: on" or "Beam autotune: off (drop muting disabled)", 2.5)
+end
+
+local function toggle_autotune()
+    set_autotune(not state.autotune)
+end
+
 local function adjust_raster(delta)
     state.raster_mod = clamp(state.raster_mod + delta, -1.0, 1.0)
     tuned(string.format("Beam raster shift: %.2f sweep", state.raster_mod))
@@ -957,6 +1104,7 @@ end
 local function show_status()
     recompute()
     if state.on then apply_opts() end
+    publish_menu_state()
     local r = refresh_hz()
     local f = render_fps()
     local src = source_fps()
@@ -973,7 +1121,8 @@ end
 local function on_video_reconfig()
     if not state.on then return end
     last_vfg_out_fps = nil
-    on_video_change()
+    update_vf_cache(nil)
+    flush_video_change()
 end
 
 local function on_file_loaded()
@@ -991,23 +1140,27 @@ end
 mp.register_event("file-loaded", on_file_loaded)
 mp.register_event("video-reconfig", on_video_reconfig)
 
-mp.add_key_binding(nil, "beam-toggle", toggle)
-mp.add_key_binding(nil, "beam-on", enable)
-mp.add_key_binding(nil, "beam-off", disable)
-mp.add_key_binding(nil, "beam-subframes-cycle", cycle_subframes)
-mp.add_key_binding(nil, "beam-subframes-auto", toggle_subframes_auto)
-mp.add_key_binding(nil, "beam-gain-up", function() adjust_gain(0.025) end)
-mp.add_key_binding(nil, "beam-gain-down", function() adjust_gain(-0.025) end)
-mp.add_key_binding(nil, "beam-headroom-up", function() adjust_headroom(0.25) end)
-mp.add_key_binding(nil, "beam-headroom-down", function() adjust_headroom(-0.25) end)
-mp.add_key_binding(nil, "beam-strength-up", function() adjust_strength(0.10) end)
-mp.add_key_binding(nil, "beam-strength-down", function() adjust_strength(-0.10) end)
-mp.add_key_binding(nil, "beam-chroma-toggle", toggle_chroma_balance)
-mp.add_key_binding(nil, "beam-direction-cycle", cycle_direction)
-mp.add_key_binding(nil, "beam-raster-up", function() adjust_raster(0.05) end)
-mp.add_key_binding(nil, "beam-raster-down", function() adjust_raster(-0.05) end)
-mp.add_key_binding(nil, "beam-anti-retention-toggle", toggle_anti_retention)
-mp.add_key_binding(nil, "beam-status", show_status)
+-- Zero-overlap default hotkeys matching input.conf & etc/menu.conf shortcuts.
+mp.add_key_binding("Ctrl+Alt+b",       "beam-toggle",                toggle)
+mp.add_key_binding(nil,                "beam-on",                    enable)
+mp.add_key_binding(nil,                "beam-off",                   disable)
+mp.add_key_binding("Ctrl+Alt+Shift+b", "beam-subframes-cycle",       cycle_subframes)
+mp.add_key_binding("Ctrl+Alt+r",       "beam-reset-auto",            reset_auto)
+mp.add_key_binding("Ctrl+Alt+4",       "beam-subframes-auto",        toggle_subframes_auto)
+mp.add_key_binding("Ctrl+Alt+3",       "beam-gain-auto",             toggle_gain_auto)
+mp.add_key_binding("Ctrl+Alt+w",       "beam-headroom-up",           function() adjust_headroom(0.25) end)
+mp.add_key_binding("Ctrl+Alt+Shift+w", "beam-headroom-down",         function() adjust_headroom(-0.25) end)
+mp.add_key_binding("Ctrl+Alt+g",       "beam-gain-up",               function() adjust_gain(0.025) end)
+mp.add_key_binding("Ctrl+Alt+Shift+g", "beam-gain-down",             function() adjust_gain(-0.025) end)
+mp.add_key_binding("Ctrl+Alt+z",       "beam-strength-up",           function() adjust_strength(0.05) end)
+mp.add_key_binding("Ctrl+Alt+Shift+z", "beam-strength-down",         function() adjust_strength(-0.05) end)
+mp.add_key_binding("Ctrl+Alt+y",       "beam-direction-cycle",       cycle_direction)
+mp.add_key_binding("Ctrl+Alt+Shift+c", "beam-chroma-toggle",         toggle_chroma_balance)
+mp.add_key_binding("Ctrl+Alt+Shift+v", "beam-anti-retention-toggle", toggle_anti_retention)
+mp.add_key_binding("Ctrl+Alt+j",       "beam-raster-up",             function() adjust_raster(0.05) end)
+mp.add_key_binding("Ctrl+Alt+Shift+j", "beam-raster-down",           function() adjust_raster(-0.05) end)
+mp.add_key_binding(nil,                "beam-autotune-toggle",       toggle_autotune)
+mp.add_key_binding("Ctrl+Alt+v",       "beam-status",                show_status)
 
 mp.register_script_message("beam", function(cmd, arg1)
     cmd = (cmd or ""):lower()
@@ -1024,6 +1177,8 @@ mp.register_script_message("beam", function(cmd, arg1)
     elseif cmd == "retarget" then
         vfg_user_off = false
         on_video_reconfig()
+    elseif cmd == "reset-auto" then
+        reset_auto()
     elseif cmd == "sweep" then
         local hz = tonumber(arg1)
         if hz and hz > 0 then
@@ -1048,11 +1203,20 @@ mp.register_script_message("beam", function(cmd, arg1)
             cycle_subframes()
         end
     elseif cmd == "gain" or cmd == "gain_vs_blur" then
-        local v = tonumber(arg1)
-        if v then
-            state.gain_vs_blur = clamp(v, 0.01, 1.0)
-            tuned(string.format("Beam gain vs blur: %.3f", state.gain_vs_blur))
+        if arg1 == "auto" then
+            state.gain_auto = true
+            state.gain_vs_blur = AUTO_GAIN
+            tuned(string.format("Beam gain vs blur: %.3f (auto)", state.gain_vs_blur))
+        else
+            local v = tonumber(arg1)
+            if v then
+                state.gain_auto = false
+                state.gain_vs_blur = clamp(v, 0.01, 1.0)
+                tuned(string.format("Beam gain vs blur: %.3f", state.gain_vs_blur))
+            end
         end
+    elseif cmd == "gain-auto" then
+        toggle_gain_auto()
     elseif cmd == "gamma" then
         if arg1 == "auto" then
             state.gamma_auto = true
@@ -1127,28 +1291,25 @@ mp.register_script_message("beam", function(cmd, arg1)
         else
             osd("beam slew: need a value, e.g. script-message beam slew 0.02", 3)
         end
+    elseif cmd == "autotune-toggle" then
+        toggle_autotune()
     elseif cmd == "autotune" then
         if arg1 == "off" or arg1 == "0" then
-            state.autotune = false
-            if duck_timer then duck_timer:kill(); duck_timer = nil end
-            state.duck = 0.0
-            state.duck_until = 0.0
-            state.sync_bad = 0
-            state.sync_attempts = 0
-            state.sync_last = nil
-            state.display_bad = 0
-            if state.on then apply_opts() end
-            osd("Beam autotune: off (drop muting disabled)", 2.5)
+            set_autotune(false)
+        elseif arg1 == "toggle" then
+            toggle_autotune()
         else
-            state.autotune = true
-            osd("Beam autotune: on", 2.5)
+            set_autotune(true)
         end
     elseif cmd == "status" or cmd == "info" then
         show_status()
     else
-        osd("beam: toggle, on, off, k <n>, sweep <hz>, subframes <n>, gain <f>, headroom <f>, strength <f>, gamma <f|auto>, chroma [0|1], direction <name>, raster <f>, slew <f>, autotune [on|off], status", 4)
+        osd("beam: toggle, on, off, reset-auto, k <n>, sweep <hz>, subframes <n>, gain <f|auto>, headroom <f>, strength [f], gamma <f|auto>, chroma [0|1], direction <name>, raster <f>, slew <f>, autotune [on|off|toggle], status", 4)
     end
 end)
+
+-- Publish initial state once at script load (zero timers, zero observers).
+publish_menu_state()
 
 -- Exposed for tests/beam-sim.lua; mpv ignores the return value.
 return {
@@ -1170,11 +1331,17 @@ return {
     enable = enable,
     disable = disable,
     toggle = toggle,
+    reset_auto = reset_auto,
+    toggle_gain_auto = toggle_gain_auto,
+    toggle_autotune = toggle_autotune,
     recompute = recompute,
-    on_video_change = on_video_change,
+    on_video_change = flush_video_change,
+    schedule_video_change = schedule_video_change,
     on_file_loaded = on_file_loaded,
     autotune_tick = autotune_tick,
+    poll_drops = poll_drops,
     on_drop_counter = on_drop_counter,
     duck_tick = duck_tick,
     effective_strength = effective_strength,
+    publish_menu_state = publish_menu_state,
 }

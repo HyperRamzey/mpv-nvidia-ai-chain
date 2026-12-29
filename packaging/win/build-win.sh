@@ -127,8 +127,29 @@ ls "$cuda_home/bin/"nvrtc*.dll >/dev/null 2>&1 \
     || error "no nvrtc*.dll found in $cuda_home/bin"
 cuda_home_win=$(cygpath -m "$cuda_home")
 export CUDA_HOME="$cuda_home_win" CUDA_PATH="$cuda_home_win"
-export CFLAGS="${CFLAGS:--O2 -pipe}"
-export CXXFLAGS="${CXXFLAGS:-$CFLAGS}"
+sys_prefix=${MINGW_PREFIX:-/ucrt64}
+if [ "${CCACHE_DISABLE:-0}" != 1 ] && command -v ccache >/dev/null 2>&1 \
+    && [ -d "$sys_prefix/lib/ccache/bin" ]; then
+    export PATH="$sys_prefix/lib/ccache/bin:$PATH"
+fi
+
+# PE/COFF has no ELF semantic interposition, so omit -fno-semantic-interposition
+# (which can trigger target warnings on MinGW GCC) and use -O3 + section GC.
+base_cflags="${CFLAGS:--O3 -pipe}"
+export CFLAGS="$base_cflags -ffunction-sections -fdata-sections"
+export CXXFLAGS="${CXXFLAGS:-$base_cflags} -ffunction-sections -fdata-sections"
+
+win_ldflags="-Wl,--gc-sections"
+if command -v ld.lld >/dev/null 2>&1; then
+    lld_probe="$work/lld-probe.exe"
+    if printf 'int main(void){return 0;}\n' \
+        | gcc -x c - -fuse-ld=lld -o "$lld_probe" >/dev/null 2>&1; then
+        win_ldflags="-fuse-ld=lld $win_ldflags"
+        msg "Using lld linker (-fuse-ld=lld)"
+    fi
+    rm -f "$lld_probe"
+fi
+export LDFLAGS="${LDFLAGS:+$LDFLAGS }$win_ldflags"
 
 # ---------------------------------------------------------------------------
 # Pinned sources, straight from the PKGBUILD
@@ -137,16 +158,22 @@ export CXXFLAGS="${CXXFLAGS:-$CFLAGS}"
 source "$root/PKGBUILD"
 
 clone_pinned() {
-    local url=$1 commit=$2 dir=$3 full=${4:-0}
+    local url=$1 commit=$2 dir=$3 full=${4:-0} sparse_ffmpeg=${5:-0}
     if [ ! -d "$dir/.git" ]; then
         msg "Cloning $dir @ ${commit:0:12}"
         git init -q "$dir"
         git -C "$dir" remote add origin "$url"
+        if [ "$sparse_ffmpeg" = 1 ]; then
+            git -C "$dir" sparse-checkout set --no-cone '/*' '!tests/ref/fate'
+        fi
     fi
     if ! git -C "$dir" cat-file -e "${commit}^{commit}" 2>/dev/null; then
         if [ "$full" = 1 ]; then
             git -C "$dir" fetch -q origin
             git -C "$dir" fetch -q origin "$commit" 2>/dev/null || true
+        elif [ "$sparse_ffmpeg" = 1 ]; then
+            git -C "$dir" fetch -q --depth=1 --filter=blob:none origin "$commit" 2>/dev/null \
+                || git -C "$dir" fetch -q --filter=blob:none origin
         else
             git -C "$dir" fetch -q --depth=1 origin "$commit" 2>/dev/null \
                 || git -C "$dir" fetch -q origin
@@ -170,8 +197,9 @@ clone_pinned "https://github.com/Dav1dde/glad.git" "$_gladcommit" "$srcdir/glad"
 clone_pinned "https://github.com/fastfloat/fast_float.git" "$_fastfloatcommit" "$srcdir/fast_float" 1
 # shellcheck disable=SC2154
 clone_pinned "https://github.com/KhronosGroup/Vulkan-Headers.git" "$_vkheaderscommit" "$srcdir/Vulkan-Headers" 1
+# Blobless sparse checkout skips ~1.5 GB of FATE reference blobs on NTFS.
 # shellcheck disable=SC2154
-clone_pinned "https://github.com/FFmpeg/FFmpeg.git" "$_ffmpegcommit" "$srcdir/FFmpeg" 0
+clone_pinned "https://github.com/FFmpeg/FFmpeg.git" "$_ffmpegcommit" "$srcdir/FFmpeg" 0 1
 
 # ---------------------------------------------------------------------------
 # Prepare mpv + libplacebo submodules
@@ -192,7 +220,6 @@ git -C "$srcdir/libplacebo" -c protocol.file.allow=always submodule update --ini
 # ---------------------------------------------------------------------------
 jobs=${JOBS:-$(nproc)}
 prefix_win=$(cygpath -m "$prefix")
-sys_prefix=${MINGW_PREFIX:-/ucrt64}
 export PKG_CONFIG_PATH="$prefix/lib/pkgconfig:$sys_prefix/lib/pkgconfig"
 
 vk_inc="$srcdir/libplacebo/3rdparty/Vulkan-Headers/include"
@@ -218,6 +245,7 @@ meson setup "$srcdir/libplacebo/build-lp" "$srcdir/libplacebo" \
     --prefix="$prefix_win" \
     --libdir=lib \
     --buildtype=plain \
+    -Db_ndebug=true \
     --default-library=static \
     -Dvulkan=enabled \
     -Dshaderc=enabled \
@@ -235,6 +263,7 @@ meson setup "$srcdir/libplacebo/build-lp" "$srcdir/libplacebo" \
 meson compile -C "$srcdir/libplacebo/build-lp" -j"$jobs"
 meson install -C "$srcdir/libplacebo/build-lp"
 
+sed -i 's/^Libs:.*/& -lstdc++/' "$prefix/lib/pkgconfig/libplacebo.pc"
 if grep -q '^Libs\.private:' "$prefix/lib/pkgconfig/libplacebo.pc"; then
     sed -i 's/^Libs\.private:.*/& -lstdc++/' "$prefix/lib/pkgconfig/libplacebo.pc"
 else
@@ -251,16 +280,27 @@ grep -q '^#define PL_HAVE_LIBDOVI 1$' "$prefix/include/libplacebo/config.h" \
 msg "Building FFmpeg (static, ${_ffmpegver} @ ${_ffmpegcommit:0:8})"
 (
     cd "$srcdir/FFmpeg"
+    # Playback-safe prune matching PKGBUILD (libpostproc was removed in FFmpeg 8+).
     ./configure \
         --prefix="$prefix" \
         --disable-shared \
         --enable-static \
+        --disable-programs \
         --disable-doc \
         --disable-debug \
-        --disable-programs \
+        --disable-avdevice \
+        --disable-devices \
+        --disable-amf \
+        --disable-v4l2-m2m \
+        --disable-encoders \
+        --enable-encoder=png,mjpeg,bmp,ppm,ac3,wrapped_avframe,rawvideo,pcm_s16le,pcm_s24le,pcm_f32le \
+        --disable-muxers \
+        --enable-muxer=spdif,matroska,webm,mp4,mov,mpegts,flac,ogg,opus,mp3,wav,adts,avif,image2,rawvideo,null \
+        --disable-filters \
+        --enable-filter=abuffer,buffer,abuffersink,buffersink,afade,aformat,afir,amerge,amix,amovie,anull,apad,aresample,asetpts,asetrate,ashowinfo,asplit,atempo,atrim,channelmap,channelsplit,dynaudnorm,loudnorm,pan,silencedetect,volume,bwdif,bwdif_cuda,crop,delogo,drawbox,eq,field,format,fps,framestep,gradfun,hflip,hqdn3d,hstack,interlace,kerndeint,negate,null,overlay,pad,pullup,rotate,scale,scale_cuda,select,setpts,showinfo,split,subtitles,thumbnail,tile,transpose,trim,unsharp,vflip,vstack,w3fdif,yadif,yadif_cuda \
         --pkg-config-flags=--static \
-        --extra-cflags="-fno-lto -I$prefix_win/include" \
-        --extra-ldflags="-L$prefix_win/lib" \
+        --extra-cflags="-fno-lto -O3 -ffunction-sections -fdata-sections -I$prefix_win/include" \
+        --extra-ldflags="-L$prefix_win/lib $win_ldflags" \
         --enable-libdav1d \
         --enable-libvpx \
         --enable-libplacebo \
@@ -280,8 +320,10 @@ msg "Building mpv (static libplacebo + FFmpeg, Windows VFX filters)"
 MSYS2_ARG_CONV_EXCL="--prefix=" meson setup "$srcdir/mpv/build" "$srcdir/mpv" \
     --prefix=/ \
     --buildtype=plain \
+    -Db_ndebug=true \
     --wrap-mode=nodownload \
     -Dlibmpv=true \
+    -Dlibavdevice=disabled \
     -Dvfx=enabled \
     -Dvulkan=enabled \
     -Dshaderc=enabled \

@@ -28,7 +28,7 @@ def kernel_source():
         strings.append(ast.literal_eval(stripped.removesuffix(";")))
         if stripped.endswith(";"):
             break
-    return "".join(strings).split('extern "C" __global__ void k_lin', 1)[0]
+    return "".join(strings).split('extern "C" __global__ void ', 1)[0]
 
 
 class TransferTests(unittest.TestCase):

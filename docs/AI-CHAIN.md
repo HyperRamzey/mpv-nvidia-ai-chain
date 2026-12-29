@@ -20,7 +20,8 @@ traps.
 | User override config | `~/.config/mpv/ai.conf` (optional; takes precedence over `/usr/share/mpv-dovi-vfx/ai.conf`) |
 | NR helper | `~/.local/bin/dlssnr-helper` — needed only when `dlssnr:passes >= 1` |
 | CRT beam simulator | `/usr/share/mpv-dovi-vfx/scripts/beam-sim.lua` + `shaders/crt-beam-sim.glsl`, `Ctrl+Alt+b` |
-| Patch | `vfx-filters.patch` (26 files against mpv `ec8b33a694830f50e9eb77e98de522963db94eb4`) |
+| RMB GUI menu | Native `AI Video (VF&X)` cascading dropdown baked into `mpv` `etc/menu.conf` (`MBTN_RIGHT`, `g-x`, `MENU`, `Shift+F10`) |
+| Patch | `vfx-filters.patch` (CUDA/VFX filters + native `etc/menu.conf` & `select.lua` against mpv `ec8b33a694830f50e9eb77e98de522963db94eb4`) |
 
 Pins: mpv `ec8b33a694830f50e9eb77e98de522963db94eb4`, libplacebo
 `aaafef9d3f42daadb89511a04a83f6355443abae` (PL_API_VER 420, libdovi), FFmpeg static
@@ -64,16 +65,27 @@ Without it, `dlssnr` fails open — it logs and stays inert; playback continues.
 ## 3. Unified Viewport-Adaptive Chain
 
 `ai.conf` ships a single `[ai]` profile with explicit labels on every stage:
-`@hwup:hwup,@dlssnr:dlssnr:passes=0:profile=cinematic:work_scale=0.5:size=panel,@vsr:vsr:scale=auto,@truehdr:truehdr:enable=no:luminance=650,@vfg:vfg:fps=auto:max-fps=0:auto-max=5:auto-cap=144`.
+`@hwup:hwup,@dlssnr:dlssnr:passes=0:profile=cinematic:work_scale=0.5:size=cap,@vsr:vsr:scale=auto,@truehdr:truehdr:enable=no:luminance=630,@vfg:vfg:fps=auto:max-fps=0:auto-max=5:auto-cap=144`.
 
+- **`@dlssnr:dlssnr:...:size=cap`** keeps `<= panel` sources (such as 1080p)
+  native into `@vsr:vsr:scale=auto` for Tensor-Core AI upscaling and keeps 4K
+  native on 4K panels, while linearly downscaling `> panel` sources (such as 4K
+  on a 1440p panel) to panel resolution *before* `@vfg` even when `passes=0` —
+  breaking the ~150 fps 4K VFG ceiling to sustain 240 fps on 1440p displays.
+- **Zero-sync shared CUDA stream & zero-copy aliasing**: all five filters share
+  one blocking `CU_STREAM_DEFAULT` on `mp_cuda_ctx_ref` (hardware-serialized
+  before `hwdec_cuda`'s legacy stream 0 without per-stage `cuStreamSynchronize`
+  CPU stalls), alias pooled `AVBufferPool` outputs via `NvCVImage_Init` + VFG
+  `AVBufferRef` ping-pong, and invoke `NvVFX_Run(..., 1)` asynchronously.
 - **`@vsr:vsr:scale=auto`** queries the actual VO viewport (`get_render_target_size`
   -> `osd_get_vo_res`, rotation-aware) and picks the smallest supported NGX
   multiplier (`4/3`, `1.5`, `2`, `3`, `4`) or passes through at 1:1.
 - **Dolby Vision (P5, P7 MEL/FEL, P8)** is decoded directly on CUDA by
   `video/filter/dovi_to_rgb.c` (using BL + paired EL from `want_early_el_pair`
   in `filters/f_output_chain.c`, with SW-decoded EL upload in `vf_hwup.c`) into
-  BT.2020 PQ RGB. Setting `dlssnr:dovi=skip` leaves DoVi untouched for native
-  libplacebo rendering.
+  BT.2020 PQ RGB, with a BT.2020 PQ identity bypass (`is_pq_identity`) and fast
+  `exp2f/log2f` math + vectorized `32x8` blocks. Setting `dlssnr:dovi=skip`
+  leaves DoVi untouched for native libplacebo rendering.
 - **`@truehdr`** starts at `enable=no` and is automatically enabled + peak-synced
   by `scripts/vfg-sync.lua` when mpv targets HDR (`pq` / `scrgb` / `hlg`), while
   staying off on SDR monitors to prevent double-tonemapping.
@@ -81,6 +93,17 @@ Without it, `dlssnr` fails open — it logs and stays inert; playback continues.
   supports optional `scene-cut=yes|no` (`AutomaticShotChangeDetectionEnabled`),
   uses metadata-only pair shells so NVDEC/DR surfaces are released immediately,
   and supports float-timestep `out-fps` for 1:1 CRT beam pacing.
+- **High-refresh Wayland + KWin 6.8+**: `ai.conf` enables `swapchain-depth=3`
+  (2.0 vsync / 8.33 ms lead at 240 Hz), `dither=fruit`, `dither-depth=10`
+  (required under Wayland `wp-color-management-v1`), `vulkan-async-compute=yes`,
+  `vulkan-async-transfer=yes`, `gpu-shader-cache=yes`, and
+  `hwdec-extra-frames=9`. Use NVIDIA driver `>= 620.85.02` for bug-free
+  `wp-fifo-v1` + `wp_commit_timer_v1` pacing across pause/unpause gaps.
+- **Native RMB menu & conflict-free hotkeys**: `Right-click` (`MBTN_RIGHT`),
+  `g-x`, `MENU`, or `Shift+F10` opens `AI Video (VF&X) ▸` (OSD on Linux, native
+  Win32 `HMENU` on Windows 11). Hotkeys avoid all stock mpv 0.42, KDE Plasma 6,
+  GNOME/Ubuntu, Windows 11, and NVIDIA App Overlay conflicts (see `README.md`
+  and `input.conf`).
 
 ## 4. NR (noise reduction) — two different things, do not confuse them
 
@@ -95,7 +118,7 @@ The requirement "NR is not the VSR denoiser" is why `dlssnr` exists. How it work
 (residual composite in display space, `den = white + peak(L)` on PQ, `den = 1` on
 SDR, anchor never replaced) is in `DLSS5-NR-PLAN.md` §3 and §6.
 
-`mpv-nr` = `hwdec=nvdec`, `vf=hwup,vsr:scale=-1:denoise=medium`. Levels: `off low
+`mpv-nr` = `hwdec=nvdec`, `vf=hwup,vsr:scale=1:mode=denoise:quality=medium`. Levels: `low
 medium high ultra`. Verified 1:1 (`vsr: init 1920x1080 -> 1920x1080`,
 `VSR: [DENOISE] … (1:1 denoising)`), colour space preserved:
 
@@ -143,9 +166,10 @@ outputs the input's own format and `params.color` is copied through.
    block must sit before the `add_project_arguments(flags, …)` calls, pushing
    `-I/opt/cuda/include` and the optional rpath into `flags` / `link_flags`.
 9. **`find-deps.py` from AUR needs `pactree`** (pacman-contrib), which is not
-   installed. Replaced with a self-contained version: `pacman -Qqo` for ownership plus
-   one `pacman -Qi` dump for the dependency graph. 26 deps detected, including `cuda`
-   and `nvidia-utils`.
+   installed. Replaced with a self-contained version: one batched `pacman -Qqo`
+   call (with partial-failure per-lib fallback) plus one `pacman -Qi` dump for
+   concrete-only transitive pruning. Direct `DT_NEEDED` resolution preserves
+   `cuda`, `nvidia-utils`, `libpipewire`, and `libjack.so=0-64`.
 10. **`pacman -U --noconfirm` cannot clear a package conflict while sudo owns stdin.**
     Remove the conflicting package first, then install.
 11. **`makepkg --builddir` does not exist** (makepkg 7.1.0). Use the `BUILDDIR`
@@ -205,17 +229,13 @@ outputs the input's own format and `params.color` is copied through.
     probe NO with the flags, YES without. Only clang has that diagnostic, which
     is why the gcc container in `release.yml` never sees it. `build()` strips
     them when it sees `LLVMPolly` in CFLAGS.
-21. **LTO must be off for this package (`options=('!lto')`).** With makepkg's
-    `lto` option and clang, `-flto=thin` lands in CFLAGS and the *static* archives
-    built here contain LLVM IR instead of machine code
-    (`ar x libplacebo.a vulkan_context.c.o && file _` -> `LLVM IR bitcode`).
-    FFmpeg's configure links that archive with gcc, which cannot read LLVM
-    bitcode, and the symbol is simply absent:
-    `mold: error: undefined symbol: pl_vulkan_create` ->
-    `ERROR: libplacebo >= 7.351.0 not found using pkg-config`. Cross-compiler LTO
-    could not work here in principle either: FFmpeg is built by gcc, everything
-    else by clang, and FFmpeg is already forced to `-fno-lto` (see the note in
-    `build()`).
+21. **Default LTO is off (`options=('!lto')`), with opt-in `USE_CLANG_LTO=1`.**
+    With makepkg's `lto` option and clang, `-flto=thin` lands in CFLAGS and
+    static archives contain LLVM IR bitcode that GCC FFmpeg cannot link.
+    `PKGBUILD` therefore defaults to GCC-safe `-O3 -fno-semantic-interposition`
+    + section GC + `mold`, while setting `USE_CLANG_LTO=1` switches all three
+    static components (`libplacebo`, `FFmpeg --toolchain=llvm --enable-lto=thin`,
+    and `mpv`) onto unified Clang ThinLTO + `lld`.
 22. **Do not hand `-flto=thin` to FFmpeg's configure.** configure tests the
     compiler with makepkg's CFLAGS *before* `--extra-cflags` applies, and it
     tests with gcc: `cc1: error: unrecognized argument to '-flto=' option: 'thin'`

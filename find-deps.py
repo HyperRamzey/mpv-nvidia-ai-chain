@@ -150,6 +150,41 @@ def resolve_dependencies(owners, graph, virtual_map=None):
     return sorted(needed)
 
 
+def query_owners(libs, runner=subprocess_get_lines):
+    """Query owning pacman packages for `libs` in a single batched `pacman -Qqo`.
+
+    Arch `pacman --query --owns --quiet <paths...>` exits non-zero if any path
+    is unowned while still printing owners for the remaining paths on stdout.
+    If a failing batch produces no stdout lines (partial-failure fallback),
+    retry each library individually so one unowned path never hides valid owners.
+    """
+    sorted_libs = sorted(libs)
+    if not sorted_libs:
+        return set()
+
+    try:
+        lines = runner(
+            ["pacman", "--query", "--owns", "--quiet", *sorted_libs],
+            fail_okay=False,
+        )
+    except subprocess.CalledProcessError as exc:
+        raw = exc.output or b""
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", errors="replace")
+        lines = raw.splitlines()
+        if not lines and len(sorted_libs) > 1:
+            lines = []
+            for lib in sorted_libs:
+                lines.extend(
+                    runner(
+                        ["pacman", "--query", "--owns", "--quiet", lib],
+                        fail_okay=True,
+                    )
+                )
+
+    return {line.strip() for line in lines if line.strip()}
+
+
 def main(argv=None):
     args = sys.argv[1:] if argv is None else argv
     if not args:
@@ -165,17 +200,9 @@ def main(argv=None):
     ldd_map = parse_ldd_map(subprocess_get_lines(["ldd"] + list(args)))
     libs = {ldd_map[so] for so in direct_sonames if so in ldd_map}
 
-    owners = set()
-    for lib in sorted(libs):
-        owners.update(
-            subprocess_get_lines(
-                ["pacman", "--query", "--owns", "--quiet", lib],
-                fail_okay=True,
-            )
-        )
-    owners.discard("")
+    owners = query_owners(libs)
 
-    graph, _ = parse_pacman_qi(subprocess_get_lines(["pacman", "--query", "--info"]))
+    graph = parse_pacman_qi(subprocess_get_lines(["pacman", "--query", "--info"]))[0]
     print(" ".join(resolve_dependencies(owners, graph)))
     return 0
 
