@@ -5,141 +5,51 @@
 // (@NOTimothyLottes), publicly released 2024.
 //   https://github.com/blurbusters/crt-beam-simulator   (crt-simulator.glsl, MIT)
 //   https://www.testufo.com/crt
-//   https://www.libretro.com/index.php/retroarch-first-program-to-support-blurbusters-crt-beam-racing-simulator-shader/
 // This file is an independent mpv-side implementation of that published
 // algorithm, not a copy of the shader source.
 //
-// WHAT IT DOES (and what the first naive version got wrong)
-//   A sample-and-hold panel shows every pixel for the whole refresh period,
-//   which is what smears moving content. A CRT lights each pixel for a moment
-//   as the beam passes. This shader reconstructs that by giving every pixel, in
-//   every colour channel, a *photon budget* measured in refreshes:
+// TALBOT-PLATEAU CONSERVATION & VARIABLE MPRT
+//   Each pixel carries a linear-light photon budget per sweep:
 //
-//       L = intensity * emission_time                        (light per sweep)
+//       intensity * emission_time == p * subframes    (p = normalised linear light)
+//       emission_time = clamp(p * subframes / h_px, 0, subframes)
 //
-//   anchored at the moment the simulated beam reaches that pixel, and emits it
-//   at the first opportunity. The pixel is lit while the current refresh window
-//   overlaps its emission window, and dark once it is spent, until the next
-//   sweep. So MPRT (the persistence that causes motion blur) is proportional to
-//   pixel brightness: bright highlights keep a long persistence, mid-tones and
-//   shadows get a very short one. That is the "variable per-pixel MPRT" of the
-//   published algorithm, and it is what avoids the two failure modes of a plain
-//   rolling black bar: banding and clipping.
-//
-// BRIGHTNESS IS PRESERVED -- and blur reduction is kept
-//   The reference defines GAIN_VS_BLUR as a brightness trade ("0.5 is half
-//   brightness spread over fewer frames") and recommends SDR mode for that
-//   reason. That cannot be shipped in an HDR chain: every displayed pixel has to
-//   keep the nits its metadata asks for, or PQ, the TrueHDR peak and the tone
-//   mapping above it stop meaning anything. Its own HOWTO (blurbusters/
-//   crt-beam-simulator issue #4) states the governing rule: the simulator is
-//   Talbot-Plateau arithmetic, so what must be conserved is the *time average*
-//   over a sweep, not the instantaneous sample.
-//
-//   So the emission is split into an intensity and a duration instead of being
-//   folded into one brightness scale:
-//
-//       intensity * emission_time == p * subframes    (p = source linear light)
-//       emission_time = p * subframes / intensity
-//
-//   MPRT == emission_time, so asking for a *higher* intensity gives a shorter,
-//   brighter flash for the same average nits: peak headroom buys sharpness
-//   instead of costing brightness. beam_headroom = 1.0 never exceeds the tone
-//   mapped peak (nothing can clip); raising it uses whatever the panel has above
-//   peak_nits. Either way the sweep integral equals the source, so enabling the
-//   beam does not change the picture's brightness -- only its persistence.
-//
-//   With TrueHDR at peak_nits=630 an SDR white (100-203 nits) is p = 0.16-0.32,
-//   i.e. a 0.32-0.64 refresh emission window at k=2: most of the blur reduction
-//   and full brightness, no headroom needed. True HDR highlights near the peak
-//   keep a longer persistence -- that is physics, not a bug: a pixel cannot be
-//   both fully bright and brief unless the panel can flash above that peak, and
-//   that is exactly what beam_headroom expresses.
-//
-//   gain_vs_blur scales the intensity the beam is allowed to use. Above 1.0 it
-//   caps how much of beam_headroom is spent, so with beam_headroom > 1 it lowers
-//   the peak flash load. Below 1.0 it takes the intensity under the tone-mapped
-//   peak: pixels brighter than it emit at that level for the full sweep, i.e.
-//   they dim and their persistence grows toward the sweep length. That is the
-//   knob's real trade -- peak load against brightness and sharpness -- and it is
-//   deliberately not clamped back up to 1.0, which made it a no-op whenever
-//   beam_headroom was at its default 1.0.
-//
-// SEAM, AND THE PREVIOUS-CYCLE CONTENT
-//   The reference reads the three trailing frames on purpose: the wrapped copy
-//   of a pixel's emission (the copy anchored one sweep earlier, which is the
-//   part still glowing at the bottom of the screen while the beam restarts at
-//   the top) has to carry the *older* frame, or the bottom of the retrace seam
-//   shows content that has not been scanned yet -- a tear at the top and bottom
-//   edges on moving content.
-//   This fork's libplacebo exposes that content through a PREV binding, but in
-//   the installed build the bind is not resolved at run time: libplacebo traces
-//   "Skipping hook due to no texture named 'PREV'" and drops the whole pass,
-//   which silently disabled the entire effect. So the previous interval below
-//   reuses the current content instead: the screen is correct, the effect is
-//   present, and the only loss is the reference's bottom-edge correction on
-//   fast motion. Restore PREV here once the fork's bind path is fixed.
+//   In HDR (PQ / scRGB), `h_px` smoothly rises from diffuse white (203 nits)
+//   to display peak (`peak_nits = 1.0`), scaled by `beam_headroom` and capped
+//   by `gain_vs_blur * max_flash` (and ST.2084's 10,000-nit encoding ceiling):
+//     * SDR-range tones (0..203 nits) keep gentle persistence without flashing
+//       at peak display luminance for <10% of a refresh.
+//     * HDR tones (203..peak_nits) receive genuine MPRT blur reduction (emit < k)
+//       whenever headroom exists up to peak_nits * beam_headroom.
+//     * Lowering gain_vs_blur below 1.0 lowers the peak flash ceiling so ONLY
+//       highlights exceeding gain_vs_blur * max_flash * peak_nits dim; midtones
+//       and shadows keep exact time-averaged luminance.
 //
 // WHERE IT RUNS
-//   HOOK OUTPUT, i.e. after the whole filter chain (hwup/dlssnr/vsr/truehdr/vfg),
-//   after scaling, after colour management and tone mapping, before dithering.
-//   That ordering is required, not preferred: the photon budget is linear
-//   light, so masking before the tone mapper would make the mask a function of
-//   the tone curve. OSD and subtitles are drawn after hooks, so they stay
-//   readable.
+//   HOOK OUTPUT: after the filter chain (hwup/dlssnr/vsr/truehdr/vfg), scaling,
+//   colour management and tone mapping, and before final dithering. Note that
+//   unpatched upstream libplacebo resets pass textures every frame, so all
+//   three rolling-sweep overlap intervals read the current OUTPUT frame.
+//   OSD and subtitles render after HOOK OUTPUT (with blend-subtitles=no).
 //
-// THE SWEEP NEEDS SUBFRAMES
-//   The beam advances once per *rendered* frame (libplacebo's `frame` counter),
-//   so the renderer must produce a new subframe every refresh: interpolation=yes
-//   with video-sync=display-resample, or the NVIDIA VFG filter presenting at the
-//   display rate. scripts/beam-sim.lua sets that up and refuses to pretend.
+// PARAMETERS (--glsl-shader-opts=crt-beam-sim/<name>=<v>):
+//   subframes       refreshes per simulated CRT sweep (native Hz / CRT Hz)
+//   gain_vs_blur    peak flash cap fraction in [0.01, 1.0]; 1.0 preserves full
+//                   metadata brightness across the whole sweep
+//   gamma           SDR power curve exponent (1.0 = linear, 2.2 = sRGB, 2.4 = BT.1886)
+//   scan_direction  top2bottom (default) / bottom2top / global / left2right / right2left
+//   raster_mod      raster phase shift in sweeps (-1..1)
+//   anti_retention  LCD only: adds `slew` to even integer subframe counts
+//   slew            anti-retention offset (default 0.001)
+//   transfer        sdr | pq | hlg | scrgb
+//   peak_nits       HDR display peak luminance in nits (PQ / scRGB)
+//   beam_headroom   HDR flash multiplier above peak_nits (1.0..8.0, clamped <=10000 nits)
+//   chroma_balance  1 = single per-pixel emission window (no chroma fringing),
+//                   0 = per-channel windows
+//   strength        modulation depth 0..1 (blends toward sample-and-hold preserving avg)
+//   levels_limited  1 = TV limited range (16..235/255), 0 = full range (0..1)
 //
-// PARAMETERS are live (--glsl-shader-opts=crt-beam-sim/<name>=<v>); names follow
-// the reference shader where it has one.
-//   subframes       FRAMES_PER_HZ: native Hz / simulated CRT Hz. Reference uses
-//                   4 for 60 fps on 240 Hz. Fractional values are allowed.
-//   gain_vs_blur    GAIN_VS_BLUR: the reference's brightness-vs-clarity trade.
-//                   Here it caps how much of beam_headroom is used, so lowering
-//                   it lengthens the emission window instead of dimming the
-//                   picture. 1.0 (default) = use the full headroom.
-//   beam_headroom   PQ only: flash intensity multiplier above the baseline ceiling
-//                   (diffuse 203 nits for SDR-range tones, pixel intensity above).
-//                   1.0 keeps diffuse pixels near 203 nits and highlights at
-//                   their metadata nits; 1.5 flashes at 1.5x for 2/3 of the
-//                   persistence. SDR is pinned to 1.0.
-//   chroma_balance  1 (default): one emission window per pixel, set by its
-//                   brightest channel, with each channel emitting at its own
-//                   intensity inside it -- hue is identical in every refresh, no
-//                   chroma ghosting. 0: per-channel windows, which gives the
-//                   bright channel the shortest persistence but separates the
-//                   channels in time (temporal colour fringing).
-//   strength        modulation depth, 0..1. 1.0 is the full rolling beam; 0.0
-//                   is plain sample-and-hold. Blending toward the input keeps
-//                   the time average (and therefore brightness) exact and only
-//                   scales the scan depth, so it is the way to make a latched
-//                   band faint without dimming the picture or moving the band.
-//                   scripts/beam-sim.lua scales below 110 Hz sweeps as 1/k
-//                   (0.50 at k=2, 0.333 at k=3, floor 0.25) when below 0.8 of
-//                   the refresh.
-//   gamma           display gamma for the linear-light budget: 2.2 for a
-//                   standard sRGB SDR output, 2.4 recommended by the reference,
-//                   1.0 to work on raw code values (PQ/HLG, approximate).
-//   scan_direction  top2bottom (default) / bottom2top / global (classic BFI) /
-//                   left2right / right2left. An ENUM parameter's default is the
-//                   FIRST name in its list (libplacebo sets initial = index 0);
-//                   a numeric default line is ignored, which is why the
-//                   recommended mode is listed first and the dispatch below is
-//                   numbered in that same order.
-//   raster_mod      raster phase shift in sweeps, to move the beam seam.
-//   anti_retention  LCD only: adds `slew` to even subframe counts so BFI cannot
-//                   beat against the panel's voltage inversion. Not needed on
-//                   OLED; see forums.blurbusters.com/viewtopic.php?t=7539.
-//   slew            the anti-retention offset itself (reference: 0.001).
-//
-// Parser note: libplacebo splits a shader on the two-character header marker and
-// aborts the whole file on an unknown command, so that marker may appear only on
-// header lines, and all PARAM blocks must come before the HOOK block. Prose here
-// never contains it.
+// Parser note: libplacebo splits hooks on the header marker; prose never contains it.
 
 //!PARAM subframes
 //!DESC refreshes per simulated CRT sweep (native Hz / CRT Hz)
@@ -148,13 +58,13 @@
 //!MAXIMUM 32.0
 4.0
 //!PARAM gain_vs_blur
-//!DESC brightness vs clarity; 1.0 preserves source nits (required for HDR)
+//!DESC peak flash cap (0.01..1.0); 1.0 preserves full source brightness
 //!TYPE float
 //!MINIMUM 0.01
 //!MAXIMUM 1.0
 1.0
 //!PARAM gamma
-//!DESC display gamma for the linear-light photon budget (1.0 = raw code values)
+//!DESC SDR display gamma for linear-light photon budget (1.0 = linear)
 //!TYPE float
 //!MINIMUM 1.0
 //!MAXIMUM 2.6
@@ -186,18 +96,20 @@ right2left
 //!MAXIMUM 0.02
 0.001
 //!PARAM transfer
-//!DESC output transfer: 0 = sdr (power curve), 1 = pq (ST.2084, what TrueHDR emits)
+//!DESC output transfer: 0 = sdr, 1 = pq (ST.2084), 2 = hlg, 3 = scrgb (linear 1.0=80 nits)
 //!TYPE ENUM int
 sdr
 pq
+hlg
+scrgb
 //!PARAM peak_nits
-//!DESC PQ only: display peak the budget is normalised to (TrueHDR luminance)
+//!DESC HDR only: display peak in nits the budget is normalised to
 //!TYPE float
 //!MINIMUM 100.0
 //!MAXIMUM 10000.0
 700.0
 //!PARAM beam_headroom
-//!DESC PQ only: how far above peak_nits the beam may flash (1.0 = never above)
+//!DESC HDR only: flash intensity multiplier above peak_nits (capped at 10000 nits)
 //!TYPE float
 //!MINIMUM 1.0
 //!MAXIMUM 8.0
@@ -214,20 +126,29 @@ pq
 //!MINIMUM 0.0
 //!MAXIMUM 1.0
 1.0
+//!PARAM levels_limited
+//!DESC 1 = TV limited range (16..235/255), 0 = full range (0..1)
+//!TYPE int
+//!MINIMUM 0
+//!MAXIMUM 1
+0
 
 //!HOOK OUTPUT
 //!BIND HOOKED
 
-// ST.2084 constants. TrueHDR emits PQ ("X2BGR10 HDR10 transfer=12") even for
-// SDR sources and video-params/gamma keeps reporting the *source* curve, so the
-// transfer must be an explicit parameter, not a guess from the source.
 #define PQ_M1 (2610.0 / 16384.0)
 #define PQ_M2 (2523.0 / 4096.0 * 128.0)
 #define PQ_C1 (3424.0 / 4096.0)
 #define PQ_C2 (2413.0 / 4096.0 * 32.0)
 #define PQ_C3 (2392.0 / 4096.0 * 32.0)
 
-// ST.2084 EOTF: PQ code value -> absolute nits.
+#define HLG_A 0.17883277
+#define HLG_B 0.28466892
+#define HLG_C 0.55991073
+
+#define TV_LO    (16.0 / 255.0)
+#define TV_RANGE (219.0 / 255.0)
+
 float pq_to_nits(float e)
 {
     float p = pow(max(e, 0.0), 1.0 / PQ_M2);
@@ -235,85 +156,148 @@ float pq_to_nits(float e)
                          1.0 / PQ_M1);
 }
 
-// ST.2084 inverse EOTF: nits -> PQ code value.
 float pq_from_nits(float nits)
 {
-    float y = pow(max(nits, 0.0) / 10000.0, PQ_M1);
+    float y = pow(clamp(nits, 0.0, 10000.0) / 10000.0, PQ_M1);
     return pow((PQ_C1 + PQ_C2 * y) / (1.0 + PQ_C3 * y), PQ_M2);
 }
 
-// Linear light for the budget, normalised so the display peak is 1.0.
-//
-// SDR uses a pure power curve, not the piecewise sRGB curve: sRGB's constants
-// are only self-consistent at gamma = 2.4, so with the default gamma = 2.2 the
-// joint was a step (0.00501 vs 0.00313 at c = 0.04045), and the inverse branch
-// tested the already-encoded value instead of its input, moving the switch
-// point and lighting deep shadows. A power curve is smooth, inverts exactly for
-// any gamma, and is what the reference shader uses.
-float bbs_decode(float c)
+float hlg_inv_oetf(float e)
 {
-    if (transfer == 1)
-        return max(pq_to_nits(c) / max(peak_nits, 1.0), 0.0);
-    c = max(c, 0.0);
-    return (gamma <= 1.001) ? c : pow(c, gamma);
+    e = max(e, 0.0);
+    return (e <= 0.5) ? (e * e / 3.0) : ((exp((e - HLG_C) / HLG_A) + HLG_B) / 12.0);
 }
 
-float bbs_encode(float c)
+float hlg_oetf(float s)
 {
-    if (transfer == 1)
-        return pq_from_nits(max(c, 0.0) * max(peak_nits, 1.0));
-    c = max(c, 0.0);
-    return (gamma <= 1.001) ? c : pow(c, 1.0 / gamma);
+    s = max(s, 0.0);
+    return (s <= 1.0 / 12.0) ? sqrt(3.0 * s) : (HLG_A * log(12.0 * s - HLG_B) + HLG_C);
 }
 
-// Per-pixel emission budget (duration in refreshes, intensity, and ceiling).
-// In HDR PQ, diffuse SDR-range tones (0..203 nits) keep their baseline flash
-// ceiling at 203 nits (`diffuse`) instead of `peak_nits`, so faces and dark
-// surfaces still span real phosphor overlaps rather than flashing for <10% of
-// a refresh at peak luminance. Highlights above diffuse raise the ceiling to
-// their own intensity so they emit across the sweep without clipping.
-void bbs_budget(vec3 p, float diffuse, float scale, float k,
+// Decode display-encoded RGB into linear light normalised so display peak = 1.0.
+// Preserves negative wide-gamut channels in scRGB mode (transfer == 3).
+vec3 bbs_decode3(vec3 c)
+{
+    if (transfer == 3)
+        return c * (80.0 / max(peak_nits, 1.0));
+    if (levels_limited == 1)
+        c = (c - vec3(TV_LO)) / TV_RANGE;
+    c = max(c, vec3(0.0));
+    if (transfer == 1) {
+        float inv_peak = 1.0 / max(peak_nits, 1.0);
+        return vec3(pq_to_nits(c.r), pq_to_nits(c.g), pq_to_nits(c.b)) * inv_peak;
+    }
+    if (transfer == 2) {
+        vec3 s = vec3(hlg_inv_oetf(c.r), hlg_inv_oetf(c.g), hlg_inv_oetf(c.b));
+        float ys = dot(s, vec3(0.2627, 0.6780, 0.0593));
+        float ootf = (ys > 0.0) ? pow(ys, 0.2) : 0.0;
+        return s * ootf;
+    }
+    if (gamma <= 1.001)
+        return c;
+    return pow(c, vec3(gamma));
+}
+
+// Re-encode normalised linear light back into the OUTPUT hook's transfer space.
+vec3 bbs_encode3(vec3 l)
+{
+    if (transfer == 3)
+        return l * (max(peak_nits, 1.0) / 80.0);
+    l = max(l, vec3(0.0));
+    vec3 e;
+    if (transfer == 1) {
+        float pk = max(peak_nits, 1.0);
+        e = vec3(pq_from_nits(l.r * pk), pq_from_nits(l.g * pk), pq_from_nits(l.b * pk));
+    } else if (transfer == 2) {
+        float yd = dot(l, vec3(0.2627, 0.6780, 0.0593));
+        float inv_ootf = (yd > 0.0) ? pow(yd, 1.0 / 1.2 - 1.0) : 0.0;
+        vec3 s = l * inv_ootf;
+        e = vec3(hlg_oetf(s.r), hlg_oetf(s.g), hlg_oetf(s.b));
+    } else if (gamma <= 1.001) {
+        e = l;
+    } else {
+        e = pow(l, vec3(1.0 / gamma));
+    }
+    if (levels_limited == 1)
+        e = e * TV_RANGE + vec3(TV_LO);
+    return e;
+}
+
+// Per-pixel emission budget (duration in refreshes, intensity, and flash cap).
+void bbs_budget(vec3 p, float diffuse, float max_flash, float gain, float k,
                 out vec3 emit, out vec3 inten, out float h_px)
 {
-    float mc = max(max(p.r, p.g), p.b);
-    h_px = ((transfer == 1) ? max(diffuse, mc) : 1.0) * scale;
+    float mc = max(max(max(p.r, p.g), p.b), 0.0);
+    float h_peak = gain * max_flash;
+    if (transfer == 1 || transfer == 3) {
+        // Smooth HDR ceiling from diffuse white (203 nits) up to display peak,
+        // scaled by max_flash (clamped <= 10000 nits) and capped by h_peak so:
+        //   - every HDR pixel in (0, peak_nits) gets emit < k (real MPRT reduction),
+        //   - lowering gain_vs_blur < 1.0 dims ONLY highlights > gain * peak_nits.
+        float h_want = mix(diffuse, 1.0, clamp(mc, 0.0, 1.0)) * max_flash;
+        h_px = max(min(h_want, h_peak), 1e-6);
+    } else {
+        h_px = max(h_peak, 1e-6);
+    }
+
     if (chroma_balance == 1) {
         float w = clamp(mc * k / h_px, 0.0, k);
         emit = vec3(w);
-        inten = (w > 1e-6 && mc > 1e-7) ? min(p * (h_px / mc), vec3(h_px)) : vec3(0.0);
+        if (w > 1e-6 && mc > 1e-7) {
+            // Scale proportionally so negative wide-gamut scRGB channels keep
+            // exact chromaticity without clamping to 0.
+            float scale = min(h_px / mc, h_px / max(mc, 1e-7));
+            inten = min(p * scale, vec3(h_px));
+        } else {
+            inten = vec3(0.0);
+        }
     } else {
-        emit = clamp(p * k / h_px, vec3(0.0), vec3(k));
+        vec3 pm = max(p, vec3(0.0));
+        emit = clamp(pm * k / h_px, vec3(0.0), vec3(k));
         inten = vec3(h_px);
     }
+}
+
+// Double-float error-free product (a * b = res.x + res.y) via IEEE-754 FMA.
+vec2 bbs_two_prod(float a, float b)
+{
+    float p = a * b;
+    return vec2(p, fma(a, b, -p));
+}
+
+// Compute fract(uframe / k) across the full 32-bit unsigned frame range using
+// double-float reciprocal + two-limb split (error < 2e-6 up to 2^32 - 1 frames).
+float bbs_phase_frac(uint uframe, float k)
+{
+    float inv_hi = 1.0 / k;
+    vec2 kp = bbs_two_prod(k, inv_hi);
+    float inv_lo = ((1.0 - kp.x) - kp.y) * inv_hi;
+
+    float u_hi = float(uframe >> 16u) * 65536.0;
+    float u_lo = float(uframe & 0xFFFFu);
+
+    vec2 t1 = bbs_two_prod(u_hi, inv_hi);
+    vec2 t2 = bbs_two_prod(u_hi, inv_lo);
+    vec2 t3 = bbs_two_prod(u_lo, inv_hi);
+    float t4 = u_lo * inv_lo;
+
+    float s = fract(t1.x);
+    s = fract(s + fract(t1.y));
+    s = fract(s + fract(t2.x));
+    s = fract(s + (t2.y + t4));
+    s = fract(s + fract(t3.x));
+    return fract(s + t3.y);
 }
 
 vec4 hook()
 {
     vec4 src = HOOKED_tex(HOOKED_pos);
-    // The previous-cycle content (the reference's prev2) would come from the
-    // fork's PREV binding. In the current build that bind is not resolved:
-    // libplacebo traces "Skipping hook due to no texture named 'PREV'" and
-    // drops the whole pass, so the shader silently did nothing. Until that is
-    // fixed, all three emission intervals carry the current content; the cost
-    // is the reference's bottom-edge tear on moving content, not the effect.
-    vec4 src_prev = src;
 
     float k = clamp(subframes, 1.0, 32.0);
-    // The reference disables the effect below two refreshes per sweep. Allowing
-    // just above one is what makes it usable with the frame generator: VFG x6 on
-    // a 165 Hz panel emits 143.86 fps, i.e. 165/143.86 = 1.147 refreshes per
-    // generated frame, one sweep per frame. The budget stays conservative there
-    // (the three overlap terms sum to at most H for p <= 1, so no clipping);
-    // what changes is the visual form: above k = 1 the emission intervals are
-    // long enough that bright pixels overlap the next window and are simply
-    // modulated, while dark pixels keep a narrow moving dark arc. Measured at
-    // k = 1.147 on 4K DoVi: the sweep integral is within 1.6% of the
-    // unmodulated picture, and the arc is ~10% of the frame. k = 1 exactly is a
-    // fixed raster position (a strobe, not a beam), so it stays disabled.
     if (k < 1.001)
         return src;
 
-    // LCD anti-retention: keep an even subframe count off the inversion pattern.
+    // LCD anti-retention: slew even integer subframe counts off panel inversion.
     float rk = floor(k + 0.5);
     bool is_int_k = abs(k - rk) < 1e-4;
     if (anti_retention == 1 && is_int_k && mod(rk, 2.0) == 0.0) {
@@ -321,74 +305,52 @@ vec4 hook()
         is_int_k = false;
     }
 
-    // Current position of the simulated beam, 0 = start of the sweep.
-    // Use integer modulo when k is integral so long playback sessions do not
-    // accumulate 24-bit float phase drift for non-power-of-two k (e.g. 3, 5).
-    // int(frame) wraps at 2^31, so past that point fall back to float mod
-    // instead of producing a negative phase.
-    float frame_f = float(frame);
+    // Precision-safe beam phase across arbitrary 32-bit frame counts:
+    //   - integer k: exact unsigned modulo (no negative phase on int32 wrap)
+    //   - fractional k: double-float FMA reduction (never loses precision at 2h
+    //     or freezes at frame = 2^24 on OLEDs).
+    uint uframe = uint(frame);
     float phase;
-    if (is_int_k && frame_f < 2147483000.0)
-        phase = float(int(frame) % int(rk)) / rk;
-    else
-        phase = mod(frame_f, k) / k;
+    if (is_int_k) {
+        uint ik = max(uint(rk), 1u);
+        phase = float(uframe % ik) / float(ik);
+    } else {
+        phase = bbs_phase_frac(uframe, k);
+    }
     float raster = fract(phase + raster_mod);
 
-    // The refresh window covers exactly one refresh of raster travel, which is
-    // why one sweep takes `k` refreshes and only 1/k of the screen is lit.
     float f_start = raster * k;
     float f_end   = f_start + 1.0;
 
-    // Where this pixel sits along the raster.
-    // mpv/libplacebo HOOKED_pos has (0, 0) at top-left and (1, 1) at bottom-right.
     float tube_pos;
-    if (scan_direction == 0)      tube_pos = HOOKED_pos.y;        // top to bottom
-    else if (scan_direction == 1) tube_pos = 1.0 - HOOKED_pos.y;  // bottom to top
-    else if (scan_direction == 2) tube_pos = 0.0;                 // global (BFI)
-    else if (scan_direction == 3) tube_pos = HOOKED_pos.x;        // left to right
-    else                          tube_pos = 1.0 - HOOKED_pos.x;  // right to left
+    if (scan_direction == 0)      tube_pos = HOOKED_pos.y;
+    else if (scan_direction == 1) tube_pos = 1.0 - HOOKED_pos.y;
+    else if (scan_direction == 2) tube_pos = 0.0;
+    else if (scan_direction == 3) tube_pos = HOOKED_pos.x;
+    else                          tube_pos = 1.0 - HOOKED_pos.x;
 
-    vec3 pc = vec3(bbs_decode(src.r), bbs_decode(src.g), bbs_decode(src.b));
-    vec3 pp = vec3(bbs_decode(src_prev.r), bbs_decode(src_prev.g), bbs_decode(src_prev.b));
+    vec3 pc = bbs_decode3(src.rgb);
 
-    // Reference SDR paper white inside an HDR PQ stream (PL_COLOR_SDR_WHITE =
-    // 203 nits, also preserved under Wayland per-display luminance scaling).
-    // Pinning the baseline PQ ceiling to max(diffuse, max_channel) keeps normal
-    // 0..203 nits midtones from flashing at full peak_nits for tiny fractions
-    // of a refresh (which turns non-active raster zones pitch black) while
-    // preserving specular highlights above 203 nits without clipping.
-    float diffuse = (transfer == 1) ? clamp(203.0 / max(peak_nits, 1.0), 0.01, 1.0) : 1.0;
-    float mult = clamp(gain_vs_blur, 0.01, 1.0)
-               * ((transfer == 1) ? clamp(beam_headroom, 1.0, 8.0) : 1.0);
+    float pk = max(peak_nits, 1.0);
+    bool is_abs_hdr = (transfer == 1 || transfer == 3);
+    float diffuse = is_abs_hdr ? clamp(203.0 / pk, 0.01, 1.0) : 1.0;
+    float max_flash = is_abs_hdr
+        ? min(clamp(beam_headroom, 1.0, 8.0), 10000.0 / pk)
+        : 1.0;
+    float gain = clamp(gain_vs_blur, 0.01, 1.0);
 
-    vec3 emit_c, inten_c, emit_p, inten_p;
-    float h_c, h_p;
-    bbs_budget(pc, diffuse, mult, k, emit_c, inten_c, h_c);
-    bbs_budget(pp, diffuse, mult, k, emit_p, inten_p, h_p);
+    vec3 emit_c, inten_c;
+    float h_c;
+    bbs_budget(pc, diffuse, max_flash, gain, k, emit_c, inten_c, h_c);
 
     float tube_frame = tube_pos * k;
 
-    // Sum the overlap of the pixel's emission intervals with the current
-    // window over three trailing sweeps, exactly as the reference does:
-    //
-    //   [t - k, t - k + emit]  previous sweep's pass over this pixel,
-    //                          carrying the previous cycle's content (PREV)
-    //   [t,     t + emit]      current sweep, current content
-    //   [t + k, t + k + emit]  next sweep, current content
-    //
-    // The wrapped copy is why a window near the end of one sweep can light
-    // the bottom of the screen while the next sweep has already started at
-    // the top: that light is the afterglow of the previous scan, and it must
-    // show the frame that scan wrote, not the frame now at the top.
-    //
-    // With integer k and no phase offset the +k copy only touches the window
-    // at a single point, but fractional k (anti_retention slew, raster_mod)
-    // makes it genuinely cover the top edge -- the reference's "fix seam for
-    // top edge".
+    // Sum overlap of the pixel's emission interval across trailing, current,
+    // and next sweeps against the current display refresh window [f_start, f_end].
     vec3 lit = vec3(0.0);
-    lit += clamp(min(vec3(tube_frame - k) + emit_p, vec3(f_end)) -
+    lit += clamp(min(vec3(tube_frame - k) + emit_c, vec3(f_end)) -
                  max(vec3(tube_frame - k), vec3(f_start)),
-                 vec3(0.0), vec3(1.0)) * inten_p;
+                 vec3(0.0), vec3(1.0)) * inten_c;
     lit += clamp(min(vec3(tube_frame) + emit_c, vec3(f_end)) -
                  max(vec3(tube_frame), vec3(f_start)),
                  vec3(0.0), vec3(1.0)) * inten_c;
@@ -396,18 +358,12 @@ vec4 hook()
                  max(vec3(tube_frame + k), vec3(f_start)),
                  vec3(0.0), vec3(1.0)) * inten_c;
 
-    // Different content cycles can overlap in the same refresh at the seam;
-    // the panel cannot flash past the configured headroom.
-    lit = min(lit, vec3(max(h_c, h_p)));
+    lit = min(lit, vec3(h_c));
+    if (transfer != 3)
+        lit = max(lit, vec3(0.0));
 
-    // Modulation depth. The sweep integral already equals the source, so
-    // blending toward the unmodulated sample-and-hold picture changes neither
-    // brightness nor the time average -- it scales only how deeply the scan
-    // modulates, and with it both the clarity gain and the visibility of the
-    // beam edge. Sweeps below fusion (e.g. 82.5 Hz at 165 Hz or 80 Hz at
-    // 240 Hz) keep fixed zone boundaries that viewers latch onto as bands, so
-    // scripts/beam-sim.lua lowers this below 110 Hz sweeps.
+    // Modulation depth preserves exact time-averaged brightness.
     lit = mix(pc, lit, clamp(strength, 0.0, 1.0));
 
-    return vec4(bbs_encode(lit.r), bbs_encode(lit.g), bbs_encode(lit.b), src.a);
+    return vec4(bbs_encode3(lit), src.a);
 }

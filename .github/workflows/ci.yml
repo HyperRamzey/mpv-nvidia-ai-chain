@@ -1,78 +1,62 @@
 # ============================================================================
-# ci.yml — fast checks on every push/PR. No package build; that is release.yml.
-# The release workflow re-runs all of this as its `validate` job, so a green
-# CI run here means the release gates will pass too.
+# ci.yml — fast checks on every push/PR and reusable validation gate for
+# release.yml via workflow_call.
 # ============================================================================
 
 name: ci
 
 on:
   push:
-    branches: [main]
   pull_request:
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
-
-env:
-  MPV_COMMIT: af46702b0501c33c3affee36bd0b2ea871528b83
 
 jobs:
   validate:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - name: Patch sha256 matches PKGBUILD
-        run: |
-          set -euo pipefail
-          sha="$(sha256sum vfx-filters.patch | cut -d' ' -f1)"
-          grep -q "$sha" PKGBUILD \
-            || { echo "::error::PKGBUILD does not pin the current patch sha256"; exit 1; }
-          echo "patch sha256: $sha"
-
-      # Every committed file in source=() must match its sha256sums pin. A
-      # stale pin here only surfaces when makepkg has downloaded and cloned
-      # the whole source list, i.e. minutes into a release build.
       - name: Local sources match their sha256sums pins
         run: python3 tools/check_pkgbuild_sums.py
 
-      - name: Patch applies to the pinned mpv commit
+      - name: Patch applies cleanly (-F0) to PKGBUILD _mpvcommit
         run: |
           set -euo pipefail
+          # shellcheck source=/dev/null
+          source ./PKGBUILD
+          echo "Testing patch against mpv commit $_mpvcommit"
           git init -q /tmp/mpv
           cd /tmp/mpv
           git remote add origin https://github.com/mpv-player/mpv.git
-          git fetch -q --depth=1 origin "$MPV_COMMIT"
+          git fetch -q --depth=1 origin "$_mpvcommit"
           git checkout -q FETCH_HEAD
-          patch -Np1 --dry-run -i "$GITHUB_WORKSPACE/vfx-filters.patch"
+          patch -Np1 -F0 --dry-run -i "$GITHUB_WORKSPACE/vfx-filters.patch"
+          echo "Patch applies cleanly with -F0 to $(git rev-parse --short HEAD)"
 
-      # The Chromium extension and its native messaging host moved to
-      # https://github.com/HyperRamzey/mpv-ai-extension, and the shellcheck and
-      # JSON-manifest gates that covered them went with the files. lua5.1 is
-      # installed here because the regression step below needs it.
       - name: Python helpers compile
         run: |
           set -euo pipefail
-          python3 -m py_compile find-deps.py tools/*.py
+          python3 -m py_compile find-deps.py tools/*.py tests/test_*.py
 
-      - name: Filter and refresh-rate regressions
+      - name: Filter, tooling, shader, and Lua regressions
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y -qq lua5.1
+          sudo apt-get install -y -qq lua5.1 luajit glslc
           python3 -m unittest discover -s tests -p 'test_*.py' -v
-          luac5.1 -p scripts/vfg-sync.lua
-          lua5.1 tests/vfg-sync-refresh.lua
-          luac5.1 -p scripts/beam-sim.lua
-          lua5.1 tests/beam-sim.lua
-          luac5.1 -p scripts/nr-toggle.lua
-          lua5.1 tests/nr-toggle.lua
+          for script in scripts/vfg-sync.lua scripts/beam-sim.lua scripts/nr-toggle.lua; do
+            luac5.1 -p "$script"
+            luajit -bl "$script" >/dev/null
+          done
+          for test in tests/vfg-sync-refresh.lua tests/beam-sim.lua tests/nr-toggle.lua; do
+            lua5.1 "$test"
+            luajit "$test"
+          done
 
-      # libplacebo aborts a whole user shader on an unknown header, and rejects
-      # a PARAM that follows the HOOK block. Both mistakes are silent at
-      # runtime (the shader simply does not load), so they get their own gate.
       - name: Beam shader headers are well formed
         run: |
           set -euo pipefail
@@ -92,7 +76,7 @@ jobs:
           fi
           for name in subframes gain_vs_blur gamma scan_direction \
                       raster_mod anti_retention slew transfer peak_nits \
-                      beam_headroom chroma_balance strength; do
+                      beam_headroom chroma_balance strength levels_limited; do
             grep -q "^//!PARAM $name$" "$shader" \
               || { echo "::error::missing PARAM $name"; exit 1; }
           done
@@ -103,22 +87,26 @@ jobs:
           set -euo pipefail
           awk 'NF && $0 !~ /^[[:space:]]*#/ && $0 !~ /^[[:space:]]*\[.*\][[:space:]]*$/ && $0 !~ /=/ {print; bad=1} END{exit bad}' ai.conf
 
-      # The .deb itself is built only in release.yml, but a syntax error or a
-      # renamed input file should fail here, not 40 minutes into a release.
-      - name: Packaging scripts are valid
+      - name: Shell & packaging scripts are valid
         run: |
           set -euo pipefail
-          bash -n packaging/deb/build-deb.sh
-          bash -n packaging/win/build-win.sh
-          bash -n packaging/mpv-ai
-          shellcheck -S warning packaging/deb/build-deb.sh packaging/win/build-win.sh packaging/mpv-ai
+          for sh in packaging/deb/build-deb.sh packaging/win/build-win.sh \
+                    packaging/mpv-ai scripts/grab-sources.sh PKGBUILD mpv.install; do
+            bash -n "$sh"
+          done
+          shellcheck -S warning \
+            packaging/deb/build-deb.sh \
+            packaging/win/build-win.sh \
+            packaging/mpv-ai \
+            scripts/grab-sources.sh
           test -x packaging/deb/build-deb.sh
           test -x packaging/win/build-win.sh
           test -x packaging/mpv-ai
+          test -x scripts/grab-sources.sh
           test -f packaging/win/mpv-ai.cmd
           for f in ai.conf input.conf README.md LICENSE.md docs/CRT-BEAM.md \
                    scripts/vfg-sync.lua scripts/nr-toggle.lua \
                    scripts/beam-sim.lua shaders/crt-beam-sim.glsl; do
             test -f "$f" || { echo "::error::missing $f"; exit 1; }
           done
-          echo 'packaging scripts ok'
+          echo 'packaging and shell scripts ok'

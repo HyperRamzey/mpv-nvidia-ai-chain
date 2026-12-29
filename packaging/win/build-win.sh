@@ -9,13 +9,13 @@
 #
 # CUDA SDK & runtime:
 #   * If CUDA_PATH / CUDA_HOME is set with include/{cuda,nvrtc}.h and
-#     lib/x64/{cuda,nvrtc}.lib, those are used.
-#   * Otherwise, official NVIDIA CUDA 12.8.1 Windows redistributable archives
-#     (cuda_cudart + cuda_nvrtc, SHA256-verified) are fetched so CI runners
-#     need no full CUDA Toolkit installer; nvrtc64_120_0.dll and
-#     nvrtc-builtins64_128.dll are bundled into the portable .zip.
-#   * NVIDIA Maxine VFX DLLs (NVVideoEffects.dll, NVCVImage.dll, etc.) are
-#     loaded at runtime via vfx_loader.c (no VFX SDK needed at build time).
+#     lib/x64/{cuda,nvrtc}.lib, those are used (-maxdepth 2 supports CUDA 13
+#     bin/x64/ layouts as well as CUDA 12 bin/).
+#   * Otherwise, official NVIDIA CUDA 12.9.2 Windows redistributable archives
+#     (cuda_cudart 12.9.79 + cuda_nvrtc 12.9.86, SHA256-verified) are fetched,
+#     bundling nvrtc*.dll + LICENSE-NVIDIA-NVRTC.txt into the portable .zip.
+#   * vulkan-1.dll is NEVER bundled so Windows loads the GPU driver's Vulkan
+#     loader from System32.
 #
 # Usage (from MSYS2 UCRT64 / MINGW64 shell):
 #   packaging/win/build-win.sh
@@ -25,8 +25,6 @@
 #   KEEP=1         keep scratch tree (no initial clean)
 # =============================================================================
 set -euo pipefail
-# pkgver, pkgrel and _* pins come from the PKGBUILD, which is sourced at run
-# time (dynamic source), hence the targeted SC2154 annotations below.
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 work=${WORKDIR:-$root/build/win}
@@ -37,12 +35,12 @@ stage=$work/stage
 prefix=$srcdir/prefix
 cuda_home=$work/cuda
 
-# Official CUDA 12.8.1 Windows x86_64 redistributables (headers + import libs
-# + runtime NVRTC DLLs). Used automatically when CUDA_PATH is unset.
-CUDA_CUDART_URL="https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-12.8.90-archive.zip"
-CUDA_CUDART_SHA256="4a39058fd8519444a81cfc7ae055d136f48d1a31ffa41ae255b35b2edd61e13b"
-CUDA_NVRTC_URL="https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvrtc/windows-x86_64/cuda_nvrtc-windows-x86_64-12.8.93-archive.zip"
-CUDA_NVRTC_SHA256="a63302a077f0248a743a1a7caa7dbd80d0fac56c6cfa9c41fa05fac9b7e5eda5"
+# Official CUDA 12.9.2 Windows x86_64 redistributables (driver-side NVRTC PTX/
+# SASS disk cache + broad R570+ compatibility).
+CUDA_CUDART_URL="https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-12.9.79-archive.zip"
+CUDA_CUDART_SHA256="179e9c43b0735ffe67207b3da556eb5a0c50f3047961882b7657d3b822d34ef8"
+CUDA_NVRTC_URL="https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvrtc/windows-x86_64/cuda_nvrtc-windows-x86_64-12.9.86-archive.zip"
+CUDA_NVRTC_SHA256="1aa0644fa53c8ca34cdc73db17bcc73530557bdd3f582c7bfdbd7916c8b48f65"
 
 msg() { printf '==> %s\n' "$*"; }
 warning() { printf 'WARNING: %s\n' "$*" >&2; }
@@ -57,7 +55,7 @@ case "${MSYSTEM:-}" in
 esac
 
 for tool in git curl tar unzip meson ninja pkg-config python3 gcc g++ make \
-            nasm patch objdump cygpath sha256sum; do
+            nasm patch objdump strip cygpath sha256sum; do
     command -v "$tool" >/dev/null 2>&1 || error "missing build tool: $tool"
 done
 
@@ -82,19 +80,23 @@ setup_cuda() {
                 msg "Using existing CUDA toolkit at $cand"
                 cp -f "$cand/include/cuda.h" "$cand/include/nvrtc.h" "$cuda_home/include/"
                 cp -f "$cand/lib/x64/cuda.lib" "$cand/lib/x64/nvrtc.lib" "$cuda_home/lib/x64/"
-                find "$cand/bin" -maxdepth 1 -type f -iname 'nvrtc*.dll' \
+                # -maxdepth 2 covers both CUDA 12 (bin/) and CUDA 13 (bin/x64/).
+                find "$cand/bin" -maxdepth 2 -type f -iname 'nvrtc*.dll' \
                      ! -iname '*.alt.dll' -exec cp -f {} "$cuda_home/bin/" \; || true
+                if [ -f "$cand/EULA.txt" ]; then
+                    cp -f "$cand/EULA.txt" "$cuda_home/LICENSE-NVIDIA-NVRTC.txt"
+                fi
                 return 0
             fi
         fi
     done
 
-    msg "Fetching official CUDA 12.8.1 Windows x86_64 redistributables (cudart + nvrtc)"
+    msg "Fetching official CUDA 12.9.2 Windows x86_64 redistributables (cudart + nvrtc)"
     local cudart_zip="$srcdir/cuda_cudart.zip"
     local nvrtc_zip="$srcdir/cuda_nvrtc.zip"
-    curl -fL --retry 3 -o "$cudart_zip" "$CUDA_CUDART_URL"
+    [ -f "$cudart_zip" ] || curl -fL --retry 3 -o "$cudart_zip" "$CUDA_CUDART_URL"
     printf '%s  %s\n' "$CUDA_CUDART_SHA256" "$cudart_zip" | sha256sum -c -
-    curl -fL --retry 3 -o "$nvrtc_zip" "$CUDA_NVRTC_URL"
+    [ -f "$nvrtc_zip" ] || curl -fL --retry 3 -o "$nvrtc_zip" "$CUDA_NVRTC_URL"
     printf '%s  %s\n' "$CUDA_NVRTC_SHA256" "$nvrtc_zip" | sha256sum -c -
 
     local tmp_ext="$srcdir/cuda-extract"
@@ -109,18 +111,18 @@ setup_cuda() {
     [ -f "$cudart_dir/include/cuda.h" ] || error "cuda.h missing from cudart archive"
     [ -f "$nvrtc_dir/include/nvrtc.h" ] || error "nvrtc.h missing from nvrtc archive"
 
-    cp -rf "$cudart_dir/include/"* "$cuda_home/include/"
-    cp -rf "$nvrtc_dir/include/"* "$cuda_home/include/"
+    cp -Rf "$cudart_dir/include/"* "$cuda_home/include/"
+    cp -Rf "$nvrtc_dir/include/"* "$cuda_home/include/"
     cp -f "$cudart_dir/lib/x64/cuda.lib" "$cuda_home/lib/x64/"
     cp -f "$nvrtc_dir/lib/x64/nvrtc.lib" "$cuda_home/lib/x64/"
-    # Skip nvrtc64_120_0.alt.dll: the redist archive ships a second 87 MB copy
-    # of the JIT compiler that nothing links against.
-    find "$nvrtc_dir/bin" -maxdepth 1 -type f -iname 'nvrtc*.dll' \
+    find "$nvrtc_dir/bin" -maxdepth 2 -type f -iname 'nvrtc*.dll' \
          ! -iname '*.alt.dll' -exec cp -f {} "$cuda_home/bin/" \;
+    if [ -f "$nvrtc_dir/LICENSE" ]; then
+        cp -f "$nvrtc_dir/LICENSE" "$cuda_home/LICENSE-NVIDIA-NVRTC.txt"
+    fi
 }
 
 setup_cuda
-# nvrtc is a runtime DT_NEEDED of the filters, so the DLL must be in the zip.
 ls "$cuda_home/bin/"nvrtc*.dll >/dev/null 2>&1 \
     || error "no nvrtc*.dll found in $cuda_home/bin"
 cuda_home_win=$(cygpath -m "$cuda_home")
@@ -135,43 +137,49 @@ export CXXFLAGS="${CXXFLAGS:-$CFLAGS}"
 source "$root/PKGBUILD"
 
 clone_pinned() {
-    local url=$1 commit=$2 dir=$3
-    if [ -d "$dir/.git" ]; then
-        return 0
+    local url=$1 commit=$2 dir=$3 full=${4:-0}
+    if [ ! -d "$dir/.git" ]; then
+        msg "Cloning $dir @ ${commit:0:12}"
+        git init -q "$dir"
+        git -C "$dir" remote add origin "$url"
     fi
-    msg "Cloning $dir @ ${commit:0:12}"
-    git init -q "$dir"
-    git -C "$dir" remote add origin "$url"
-    git -C "$dir" fetch -q --depth=1 origin "$commit"
-    git -C "$dir" checkout -q FETCH_HEAD
+    if ! git -C "$dir" cat-file -e "${commit}^{commit}" 2>/dev/null; then
+        if [ "$full" = 1 ]; then
+            git -C "$dir" fetch -q origin
+            git -C "$dir" fetch -q origin "$commit" 2>/dev/null || true
+        else
+            git -C "$dir" fetch -q --depth=1 origin "$commit" 2>/dev/null \
+                || git -C "$dir" fetch -q origin
+        fi
+    fi
+    git -C "$dir" checkout -q --force --detach "$commit"
+    [ "$(git -C "$dir" rev-parse HEAD)" = "$commit" ] \
+        || error "checkout of $commit failed in $dir"
 }
 
 # shellcheck disable=SC2154
-clone_pinned "https://github.com/mpv-player/mpv.git" "$_mpvcommit" "$srcdir/mpv"
+clone_pinned "https://github.com/mpv-player/mpv.git" "$_mpvcommit" "$srcdir/mpv" 0
 # shellcheck disable=SC2154
-clone_pinned "https://code.videolan.org/videolan/libplacebo.git" "$_lpcommit" "$srcdir/libplacebo"
+clone_pinned "https://code.videolan.org/videolan/libplacebo.git" "$_lpcommit" "$srcdir/libplacebo" 0
 # shellcheck disable=SC2154
-clone_pinned "https://github.com/FFmpeg/nv-codec-headers.git" "$_nvcodecheaders" "$srcdir/nv-codec-headers"
+clone_pinned "https://github.com/FFmpeg/nv-codec-headers.git" "$_nvcodecheaders" "$srcdir/nv-codec-headers" 0
+# Full fetch for small libplacebo submodules so gitlink checkout always succeeds.
 # shellcheck disable=SC2154
-clone_pinned "https://github.com/Dav1dde/glad.git" "$_gladcommit" "$srcdir/glad"
+clone_pinned "https://github.com/Dav1dde/glad.git" "$_gladcommit" "$srcdir/glad" 1
 # shellcheck disable=SC2154
-clone_pinned "https://github.com/fastfloat/fast_float.git" "$_fastfloatcommit" "$srcdir/fast_float"
+clone_pinned "https://github.com/fastfloat/fast_float.git" "$_fastfloatcommit" "$srcdir/fast_float" 1
 # shellcheck disable=SC2154
-clone_pinned "https://github.com/KhronosGroup/Vulkan-Headers.git" "$_vkheaderscommit" "$srcdir/Vulkan-Headers"
-
+clone_pinned "https://github.com/KhronosGroup/Vulkan-Headers.git" "$_vkheaderscommit" "$srcdir/Vulkan-Headers" 1
 # shellcheck disable=SC2154
-clone_pinned "https://github.com/FFmpeg/FFmpeg.git" "$_ffmpegcommit" "$srcdir/FFmpeg"
+clone_pinned "https://github.com/FFmpeg/FFmpeg.git" "$_ffmpegcommit" "$srcdir/FFmpeg" 0
 
 # ---------------------------------------------------------------------------
 # Prepare mpv + libplacebo submodules
 # ---------------------------------------------------------------------------
-# The patched file is the marker: a clean clone never has it, and a KEEP=1
-# re-run must not apply the same patch twice. `git diff` is not usable here
-# because the patch itself is a tracked-file modification.
-if [ ! -f "$srcdir/mpv/video/filter/vf_dlssnr.c" ]; then
-    msg "Applying vfx-filters.patch to mpv"
-    patch -d "$srcdir/mpv" -Np1 -i "$root/vfx-filters.patch"
-fi
+git -C "$srcdir/mpv" reset --hard -q HEAD
+git -C "$srcdir/mpv" clean -fdq -e build
+msg "Applying vfx-filters.patch to mpv"
+patch -d "$srcdir/mpv" -Np1 -F0 -i "$root/vfx-filters.patch"
 
 git -C "$srcdir/libplacebo" config submodule.3rdparty/glad.url "$srcdir/glad"
 git -C "$srcdir/libplacebo" config submodule.3rdparty/fast_float.url "$srcdir/fast_float"
@@ -269,11 +277,12 @@ msg "Building FFmpeg (static, ${_ffmpegver} @ ${_ffmpegcommit:0:8})"
 )
 
 msg "Building mpv (static libplacebo + FFmpeg, Windows VFX filters)"
-meson setup "$srcdir/mpv/build" "$srcdir/mpv" \
+MSYS2_ARG_CONV_EXCL="--prefix=" meson setup "$srcdir/mpv/build" "$srcdir/mpv" \
     --prefix=/ \
     --buildtype=plain \
     --wrap-mode=nodownload \
     -Dlibmpv=true \
+    -Dvfx=enabled \
     -Dvulkan=enabled \
     -Dshaderc=enabled \
     -Dd3d11=enabled \
@@ -288,32 +297,43 @@ grep -q 'VFX filters: enabled' "$srcdir/mpv/build/meson-logs/meson-log.txt" \
     || error "VFX filters were not enabled in Windows mpv build"
 
 # ---------------------------------------------------------------------------
-# Verify self-contained linkage (no shared libav* / libplacebo) & stage zip
+# Verify self-contained linkage & exports (no SIGPIPE inversion!)
 # ---------------------------------------------------------------------------
 for bin in "$srcdir/mpv/build/mpv.exe" "$srcdir/mpv/build/libmpv-2.dll"; do
     [ -f "$bin" ] || error "missing build artifact: $bin"
-    if objdump -p "$bin" | grep -Eqi 'DLL Name:.*(avcodec|avfilter|avformat|avutil|placebo)'; then
-        objdump -p "$bin" | grep -Ei 'DLL Name:' >&2
+    obj_out=$(objdump -p "$bin")
+    if grep -Eqi 'DLL Name:.*(avcodec|avdevice|avfilter|avformat|avutil|swscale|swresample|placebo)' <<<"$obj_out"; then
+        printf '%s\n' "$obj_out" | grep -Ei 'DLL Name:' >&2
         error "$bin links shared FFmpeg or libplacebo"
     fi
 done
 
+libmpv_exports=$(objdump -p "$srcdir/mpv/build/libmpv-2.dll")
+grep -q 'mpv_client_api_version' <<<"$libmpv_exports" \
+    || error "libmpv-2.dll does not export mpv_client_api_version"
+
 cp -f "$srcdir/mpv/build/mpv.exe" "$stage/"
-# mpv.com is the console wrapper and exists only for win32-subsystem=windows.
 if [ -f "$srcdir/mpv/build/mpv.com" ]; then
     cp -f "$srcdir/mpv/build/mpv.com" "$stage/"
 fi
 cp -f "$srcdir/mpv/build/libmpv-2.dll" "$stage/"
-find "$cuda_home/bin" -maxdepth 1 -type f -iname 'nvrtc*.dll' \
-     ! -iname '*.alt.dll' -exec cp -f {} "$stage/" \;
+strip --strip-unneeded "$stage/libmpv-2.dll"
+strip "$stage/mpv.exe"
+[ -f "$stage/mpv.com" ] && strip "$stage/mpv.com"
 
-# Bundle the MSYS2 runtime and Vulkan loader DLLs required by mpv.exe /
-# libmpv-2.dll. OS/GPU DLLs (d3d11.dll, nvcuda.dll) are not in the MSYS2 bin
-# directory and are left to Windows and the NVIDIA driver.
+find "$cuda_home/bin" -maxdepth 2 -type f -iname 'nvrtc*.dll' \
+     ! -iname '*.alt.dll' -exec cp -f {} "$stage/" \;
+if [ -f "$cuda_home/LICENSE-NVIDIA-NVRTC.txt" ]; then
+    cp -f "$cuda_home/LICENSE-NVIDIA-NVRTC.txt" "$stage/"
+fi
+
+# Bundle MSYS2 runtime DLLs required by mpv.exe / libmpv-2.dll, explicitly
+# excluding system/driver loaders such as vulkan-1.dll (must come from System32).
 python3 - "$stage" "$sys_prefix/bin" <<'PY'
 import os, re, shutil, subprocess, sys
 
 stage_dir, msys_bin = sys.argv[1], sys.argv[2]
+FORBIDDEN = {"vulkan-1.dll", "nvcuda.dll", "d3d11.dll", "dxgi.dll", "opengl32.dll"}
 seen = set()
 queue = [os.path.join(stage_dir, f) for f in os.listdir(stage_dir)
          if f.lower().endswith((".exe", ".dll"))]
@@ -327,9 +347,10 @@ while queue:
     out = subprocess.check_output(["objdump", "-p", path], text=True, errors="replace")
     for m in dll_re.finditer(out):
         name = m.group(1)
+        if name.lower() in FORBIDDEN:
+            continue
         src = os.path.join(msys_bin, name)
         if not os.path.isfile(src):
-            # Case-insensitive fallback check
             matches = [e for e in os.listdir(msys_bin) if e.lower() == name.lower()]
             if matches:
                 src = os.path.join(msys_bin, matches[0])
@@ -342,6 +363,9 @@ while queue:
             queue.append(dst)
 PY
 
+[ ! -f "$stage/vulkan-1.dll" ] \
+    || error "vulkan-1.dll must not be bundled (shadows NVIDIA System32 Vulkan loader)"
+
 mkdir -p "$stage/portable_config/scripts" "$stage/portable_config/shaders"
 cp -f "$root/ai.conf" "$stage/portable_config/ai.conf"
 cp -f "$root/input.conf" "$stage/portable_config/input.conf"
@@ -351,9 +375,9 @@ cp -f "$root/shaders/crt-beam-sim.glsl" "$stage/portable_config/shaders/"
 cp -f "$root/packaging/win/mpv-ai.cmd" "$stage/mpv-ai.cmd"
 cp -f "$root/README.md" "$root/LICENSE.md" "$stage/"
 
-mpv_ver=$(git -C "$srcdir/mpv" describe --always --tags --match 'v[0-9]*' | sed -e 's/^v//' -e 's/-/_/g')
+# Use PKGBUILD's pinned pkgver so shallow tagless clones never degrade to a raw SHA.
 # shellcheck disable=SC2154
-zip_name="${pkgname}-${mpv_ver}-${pkgrel}-win64.zip"
+zip_name="${pkgname}-${pkgver}-${pkgrel}-win64.zip"
 zip_path="$out/$zip_name"
 rm -f "$zip_path"
 python3 - "$stage" "$zip_path" <<'PY'

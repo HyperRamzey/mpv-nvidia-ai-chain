@@ -1,11 +1,17 @@
 __pycache__/
 *.pyc
+.pytest_cache/
+.ruff_cache/
 pkg/
 src/
 *.pkg.tar.zst
+*.pkg.tar.xz
 *.pkg.tar
 *.tar.xz
+*.sha256
 .ccache/
 dist/
 dist-deb/
+dist-win/
 build/
+sources-bundle.txt

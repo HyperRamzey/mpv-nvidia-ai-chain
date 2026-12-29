@@ -15,26 +15,21 @@ traps.
 
 | Thing | Path |
 | --- | --- |
-| Package | `mpv-dovi-vfx-git 0.41.0_1275_g488fec0789-6` (`/usr/bin/mpv`, `/usr/lib/libmpv.so.2.6.0`) |
-| Built artefact | `~/ai-video/build/arch/mpv-dovi-vfx-git-0.41.0_1275_g488fec0789-6-x86_64.pkg.tar.zst` |
-| PKGBUILD + sources | `~/ai-video/build/arch/` (`PKGBUILD`, `vfx-filters.patch`, `find-deps.py`, `mpv.install`) |
-| AI chain config | `~/.config/mpv/ai.conf` (six auto profiles + `[ai]`) |
-| NR (VSR denoiser) config | `~/.config/mpv/nr.conf` |
-| Wrappers | `~/.local/bin/mpv-ai`, `~/.local/bin/mpv-nr` |
-| NR helper | `~/.local/bin/dlssnr-helper` — **must be running** for `dlssnr` |
-| Old player backup | `~/ai-video/build/backup-mpv-dovi-git/` (binary + libmpv + headers) |
-| CRT beam simulator | `~/.config/mpv/scripts/beam-sim.lua` + `~/.config/mpv/shaders/crt-beam-sim.glsl`, `Ctrl+Alt+b` |
-| Patch (24 files, 10881 lines) | `~/ai-video/build/arch/vfx-filters.patch`, sha256 `c6798141…97a8` |
+| Package | `mpv-dovi-vfx-git 0.42.0_314_gec8b33a694-15` (`/usr/bin/mpv`, `/usr/lib/libmpv.so.2`, `/usr/bin/mpv-ai`) |
+| Turnkey shared assets | `/usr/share/mpv-dovi-vfx/` (`ai.conf`, `input.conf`, `scripts/*.lua`, `shaders/crt-beam-sim.glsl`) |
+| User override config | `~/.config/mpv/ai.conf` (optional; takes precedence over `/usr/share/mpv-dovi-vfx/ai.conf`) |
+| NR helper | `~/.local/bin/dlssnr-helper` — needed only when `dlssnr:passes >= 1` |
+| CRT beam simulator | `/usr/share/mpv-dovi-vfx/scripts/beam-sim.lua` + `shaders/crt-beam-sim.glsl`, `Ctrl+Alt+b` |
+| Patch | `vfx-filters.patch` (26 files against mpv `ec8b33a694830f50e9eb77e98de522963db94eb4`) |
 
-Pins: mpv `af46702b0501c33c3affee36bd0b2ea871528b83`, libplacebo
-`4cae5a1bdc32084b4757eca9906433d56f3aa3d4` (PL_API_VER 420, libdovi), FFmpeg static
-master `e920010456cc440917ca9986d209daab00144f72` (9.1.git), nv-codec-headers
+Pins: mpv `ec8b33a694830f50e9eb77e98de522963db94eb4`, libplacebo
+`aaafef9d3f42daadb89511a04a83f6355443abae` (PL_API_VER 420, libdovi), FFmpeg static
+master `3d3458340eb5c5516ff6c47f822301c4c8834f9b` (9.1.git), nv-codec-headers
 `f2053071ea93137255b6dcf42e9b4c9e0965a44e`, nasm 3.02.
 
-`/usr/bin/mpv --version` → `v0.42.0-289-gaf46702b0-dirty`, `libplacebo v7.420.0`,
-`FFmpeg version: N-130121-ge920010456`. DoVi FEL option still present
-(`--vf=format=help` lists `enhancement-layer`). The patch applies cleanly to a
-pristine `af46702b` (`patch -Np1 --dry-run`, 0 rejects).
+DoVi FEL option is verified in `check()` (`--vf=format=help` lists
+`enhancement-layer`), all 5 filters are verified (`hwup`, `vsr`, `truehdr`,
+`vfg`, `dlssnr`), and `vfx-filters.patch` applies with `-F0` (0 fuzz, 0 rejects).
 
 From r13 on, the package also carries the experimental Win32 build: `packaging/win/build-win.sh`
 (MSYS2 UCRT64) plus Win32 paths in the filter patch (`LoadLibraryExW` VFX
@@ -66,42 +61,26 @@ The NR helper is not a service and does not survive a reboot:
 
 Without it, `dlssnr` fails open — it logs and stays inert; playback continues.
 
-## 3. Resolution policy (verified per case)
+## 3. Unified Viewport-Adaptive Chain
 
-Chain applied: `hwup, vsr:scale=4/3, truehdr:enable=yes:luminance=630,
-dlssnr:passes=2:profile=cinematic:work_scale=0.5:size=panel,
-vfg:fps=auto:max-fps=110`.
+`ai.conf` ships a single `[ai]` profile with explicit labels on every stage:
+`@hwup:hwup,@dlssnr:dlssnr:passes=0:profile=cinematic:work_scale=0.5:size=panel,@vsr:vsr:scale=auto,@truehdr:truehdr:enable=no:luminance=650,@vfg:vfg:fps=auto:max-fps=0:auto-max=5:auto-cap=144`.
 
-| Source | Chain | Observed |
-| --- | --- | --- |
-| 1920×1080 SDR 48 fps | full (`ai-vsr`) | `vsr: init 1920x1080 -> 2560x1440`, `dlssnr-status: passes=2 work=1280x720 cost≈11.6ms`, `vfg k=2 out=96` |
-| 1280×720 SDR | full | `vsr: init 1280x720 -> 1707x960` |
-| 3840×2160 P7 48 fps | `ai-big` | no VSR; `truehdr-status: mode=passthrough` (PQ); NR at `work=1280x720`; `vfg k=2 out=96` |
-| 3840×2160 HDR10 48 fps | `ai-big` | same, `truehdr-status: mode=passthrough` |
-| 3840×2160 P5 | `ai-big-p5` | no filters at all: native libplacebo DoVi path (see §6) |
-| any 2160p | — | `dlssnr`'s `size=panel` shrinks to the panel with its own Mitchell kernel; the VO's `dscale` has nothing left to do |
-
-`Unsupported format` errors: **0** in every case. VFG output rate measured with
-`${estimated-vf-fps}`: **96** on 24 and 48 fps sources, **24** with the chain off.
-
-The gate keys on **source** height (`video-params/h` is pre-filter — it still reports
-1080 while the chain outputs 1440), so 720p/1080p take VSR, 1440p/2160p do not.
-
-`vfg` also has **`out-fps`** (float timestep mode, `0` = off): the engine is built
-with `FrameMultiplier=0` and each generated frame is placed on an exact time grid,
-so the output rate can be any value, e.g. `165/2 = 82.5` for the CRT beam chain.
-Runtime: `vf-command vfg out-fps 82.5`, back with `out-fps 0` (the switch is
-detected and re-Loads the engine, because the multiplier *mode* is part of it).
-`fps` accepts 2..8. `AutomaticShotChangeDetectionEnabled` is forced off: on a
-detected shot change the engine emits the current frame as-is and silently drops
-generated frames.
-
-`fps=auto` picks the largest integer K in 2..4 that fits under `max-fps` (updated
-dynamically to the active display refresh by `scripts/vfg-sync.lua`, 60 Hz
-fallback): 48→2 (96), 24→4 (96), 120→passthrough (`reason=max-fps`). The cap is
-the live display refresh, not a fixed 110: with the beam simulator on, `beam`
-retargets VFG to `display/k` (82.5 on a 165 Hz panel) and this cap no longer
-gates it — the timestep path owns the rate.
+- **`@vsr:vsr:scale=auto`** queries the actual VO viewport (`get_render_target_size`
+  -> `osd_get_vo_res`, rotation-aware) and picks the smallest supported NGX
+  multiplier (`4/3`, `1.5`, `2`, `3`, `4`) or passes through at 1:1.
+- **Dolby Vision (P5, P7 MEL/FEL, P8)** is decoded directly on CUDA by
+  `video/filter/dovi_to_rgb.c` (using BL + paired EL from `want_early_el_pair`
+  in `filters/f_output_chain.c`, with SW-decoded EL upload in `vf_hwup.c`) into
+  BT.2020 PQ RGB. Setting `dlssnr:dovi=skip` leaves DoVi untouched for native
+  libplacebo rendering.
+- **`@truehdr`** starts at `enable=no` and is automatically enabled + peak-synced
+  by `scripts/vfg-sync.lua` when mpv targets HDR (`pq` / `scrgb` / `hlg`), while
+  staying off on SDR monitors to prevent double-tonemapping.
+- **`@vfg`** queries `get_display_fps` directly on Frame 1 when `max-fps=0`,
+  supports optional `scene-cut=yes|no` (`AutomaticShotChangeDetectionEnabled`),
+  uses metadata-only pair shells so NVDEC/DR surfaces are released immediately,
+  and supports float-timestep `out-fps` for 1:1 CRT beam pacing.
 
 ## 4. NR (noise reduction) — two different things, do not confuse them
 
@@ -258,26 +237,18 @@ outputs the input's own format and `params.color` is copied through.
   is still carried (the frame keeps its PQ/primaries tags), only the sample depth
   drops.
 
-- **DoVi P7 + `hwup,vfg` asserts on exit**: `vo_gpu_next.c:2507 uninit: Assertion
-  p->num_dr_buffers == 0`, so quit produces a core dump instead of a clean exit.
-  Playback itself is unaffected. Pre-existing and VFG-specific; not caused by
-  `dlssnr` and not fixed.
-- **FEL is knowingly lost when NR runs on P7.** `dlssnr` marks its output `no_dovi`
-  + `no_enhancement_layer` so `el_pair` drops the EL rather than pairing it with a
-  moved base layer. `vsr` and `vfg` set the same flags, so a rebuilt frame is never
-  given the RPU back. Keep plain `mpv` (no AI) when FEL detail matters; `dovi=skip`
-  keeps FEL and drops NR.
-- **P5 is left to libplacebo, with no AI filters** (`ai-*-p5` set no `vf`). P5 is
-  ICtCp, not YCbCr: every filter here converts to RGB with a YCbCr matrix, and the
-  polynomial/MMR reshape exists only in libplacebo's shader. The earlier policy
-  ("only NR is unsafe on P5") was wrong — VSR and VFG corrupted it just as badly.
-  P5 now plays exactly as plain `mpv` does. Verified by construction; no P5 sample
-  exists in the local corpus.
-- **A dead helper now fails over in ~1 frame, not 4 s per frame.** First failure
-  still costs the full `timeout` (4000 ms) because that is the only probe available;
-  after that `SHM_HELPER_STATE` short-circuits the wait, and three failed frames in a
-  row latch `helper_dead` — the filter becomes a passthrough until a seek or reopen.
-  Measured: 4 s clip, helper stopped, `spawn=0` → 10 s wall instead of ~6 minutes.
+- **Dolby Vision P5 / P7 FEL / P8 in-chain CUDA reconstruction**:
+  `dovi_to_rgb.c` decodes P5 (IPTPQc2), P7 (BL+EL MEL/FEL), and P8 into BT.2020
+  PQ RGB with 1-LSB IGN dithering on CUDA, and `want_early_el_pair` in
+  `filters/f_output_chain.c` pairs the EL ahead of all AI filters (`vsr`,
+  `dlssnr`, `truehdr`, `vfg`). When an input carries RPU-less Dolby Vision or
+  unsupported ICtCp/YCgCo, filters pass it through cleanly to libplacebo.
+- **VFG quit-time DR-buffer lifetime fixed**: `vf_vfg.c` frees input frames
+  immediately after staging into `SrcImage1`, keeping only a lightweight
+  metadata shell across output subframes so NVDEC/DR surfaces are never pinned.
+- **Dead helper fast-fail**: `vf_dlssnr.c` checks `SHM_QUIT` and
+  `SHM_HELPER_STATE` on frame 1 (no 4000 ms stall when stopped), resyncs
+  wrap-safe sequences, and latches passthrough after 3 consecutive failures.
 - **`dlssnr` no longer blocks file open on helper launch.** `helper_spawn()` uses
   `posix_spawn` without `waitpid` instead of `system()`; `dlssnr-helper start` brings
   up Python plus a Proton container and used to stall the first frame for seconds.

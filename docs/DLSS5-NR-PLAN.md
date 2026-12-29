@@ -151,31 +151,14 @@ For SDR the identical code path with `den = 1.0` and bt.1886 in place of PQ.
 
 Everything ≤ panel res; nothing is ever processed at 2160p except the shader downscale.
 
-### DoVi matrix (what the chain can and cannot keep)
+### DoVi matrix (current CUDA reconstruction in `dovi_to_rgb.c` + `want_early_el_pair`)
 | source | in-chain NR | note |
 |---|---|---|
-| SDR bt.709/1886 | ✔ exact | |
-| HDR10 / PQ | ✔ | residual composite preserves the range |
-| DoVi **P8.1** | ✔ | = HDR10 + RPU; RPU not consumed in-chain |
-| DoVi **P7** | ✔ as BL | EL only consumed by libplacebo at present → **EL lost** once any in-chain filter runs. Known and accepted |
-| DoVi **P5** | ✘ not attempted | ICtCp, not YCbCr. No AI filter runs on it — see below |
-
-P5 is handled **by policy in `ai.conf`, not inside the filter**. The three `-p5`
-profiles set no `vf` at all: playback falls through to libplacebo's native DoVi
-path, byte-for-byte what plain `mpv` does.
-
-The earlier policy here was wrong. It skipped NR on P5 but kept VSR and VFG on the
-theory that only the residual composite was domain-sensitive. P5 is **ICtCp**, not
-a YCbCr encoding: `matrix_from_repr()` cannot produce a correct RGB conversion for
-it (`PL_COLOR_SYSTEM_DOLBYVISION` is only right for the P7/P8 BT.2020 base layers),
-and the IPTPQc2 polynomial/MMR reshape exists only in libplacebo's shader. So *any*
-in-chain filter that round-trips through RGB destroys P5 — VSR and VFG as much as
-NR. The only correct chain is no chain.
-
-Policy is sufficient here because the profile number is readable from
-`current-tracks/video/dolby-vision-profile` (trap in §6); no per-frame detection
-inside the filter is needed. Verified by construction — there is no P5 sample in
-the local corpus.
+| SDR bt.709/1886 | ✔ exact | sRGB residual domain |
+| Linear (`PL_COLOR_TRC_LINEAR`) | ✔ exact | `DLSSNR_TRC_LINEAR` (no double-gamma crush) |
+| HDR10 / PQ & HLG | ✔ exact | residual composite preserves range + `MP_CSP_LIGHT_SCENE_HLG` |
+| DoVi **P5 / P7 (MEL+FEL) / P8** | ✔ CUDA decoded | `f_output_chain.c` pairs BL+EL before all AI filters (`want_early_el_pair`), `vf_hwup.c` uploads SW-decoded EL to CUDA, and `dovi_to_rgb.c` decodes directly to BT.2020 PQ RGB with 1-LSB IGN dithering |
+| `dovi=skip` | passthrough | leaves Dolby Vision frames untouched for native libplacebo rendering |
 
 ## 5. Settings surface as implemented
 
@@ -336,26 +319,19 @@ auto` round-trip. An explicit 2/3/4 keeps the old gate semantics exactly.
   `DOLBYVISION`. Any filter that rebuilds a frame in RGB must set `no_dovi` +
   `no_enhancement_layer`, or libplacebo applies a DoVi reshape to RGB pixels.
 
-### Shipped profile set (`~/.config/mpv/ai.conf`)
+### Shipped profile (`ai.conf`)
 
-Six mutually exclusive profiles, all `profile-restore=copy-equal`:
+One unified `[ai]` profile (`vo=gpu-next`, `gpu-api=vulkan`, `hwdec=nvdec`,
+`hwdec-extra-frames=9`) with explicit labels on every filter:
+`@hwup:hwup,@dlssnr:dlssnr:passes=0:profile=cinematic:work_scale=0.5:size=panel,@vsr:vsr:scale=auto,@truehdr:truehdr:enable=no:luminance=650,@vfg:vfg:fps=auto:max-fps=0:auto-max=5:auto-cap=144`.
 
-| profile | condition | chain |
-|---|---|---|
-| `ai-vsr` | h ≤ 1080, not P5 | `hwup,vsr:scale=4/3,truehdr,dlssnr:2:cinematic:ws.5,vfg:auto:110` |
-| `ai-vsr-p5` | h ≤ 1080, P5 | **no `vf`** — native DoVi path |
-| `ai-mid` | 1080 < h ≤ 1440, not P5 | no VSR |
-| `ai-mid-p5` | 1080 < h ≤ 1440, P5 | **no `vf`** — native DoVi path |
-| `ai-big` | h > 1440, not P5 | no VSR, downscale first |
-| `ai-big-p5` | h > 1440, P5 | **no `vf`** — native DoVi path |
-
-`[ai]` sets `hwdec=nvdec` (mandatory: `hwdec=vulkan` yields Vulkan images that
-`hwup` cannot upload — `sws_scale failed`, whole chain disables).
-
-Verified on the installed binary: 1080p SDR → `ai-vsr`; P7 2160p48 and HDR10
-2160p48 → `ai-big` with `truehdr-status: mode=passthrough` on the HDR10 one;
-`dlssnr-status` and `vfg-status` present in all three; no mid-playback profile
-flip.
+- `vf_dlssnr` uses pooled CUDA output buffers (`mp_cuda_buf_pool` in
+  `cuda_shared.c`), native `sm_XX` CUBIN compilation + disk cache, 1-LSB IGN
+  dithering, SHM v20 zeroing of `SHM_LAYER_PROXY_SEQ`/`SHM_LAYER_ANSWER_SEQ`,
+  full SHM defaults, wrap-safe sequence resync, and frame-1 `SHM_QUIT` /
+  `SHM_HELPER_STATE` fast-fail.
+- `vf_vfg` drops input frames into metadata-only shells right after staging,
+  eliminating the historical quit-time `num_dr_buffers == 0` assertion.
 
 ### Fixes from the chain audit (pkgrel 5)
 
@@ -385,30 +361,17 @@ Patch 8527 → 8581 lines, sha256 `8e487d9f…`.
 | `hwup` computed NV12 chroma as `h/2` rows, leaving the last row of an odd-height source uninitialised | `ceil(h/2)` for both the allocation and the copy | no odd-height sample; arithmetic fix |
 | literal `\n` in the FEL log line | removed | — |
 
-## 7. Known defects
+## 7. Known limits (r15)
 
-1. **DoVi + `hwup,vfg` asserts on exit.** `vo_gpu_next.c:2507 uninit: Assertion
-   p->num_dr_buffers == 0` → core dump instead of a clean quit. Pre-existing and
-   VFG-specific (the synthesised frame's DR buffer outlives the VO's tracking).
-   Playback, presentation and all output before the quit are unaffected. Not
-   caused by `dlssnr`; not fixed here.
-2. **FEL is lost when NR runs on P7.** By design: `dlssnr` marks its output
-   `no_dovi` + `no_enhancement_layer`, and `vsr`/`vfg` set the same two flags, so
-   `el_pair` drops the EL rather than pairing it with a moved base layer. Use
-   plain `mpv` (no AI) when FEL detail matters; `dlssnr:dovi=skip` on a one-off
-   command line keeps FEL and drops NR.
-3. **1080p48 is the stress case.** VSR + 2-pass NR + FG presents ~95/s with
-   `drop≈310–340` over 18 s: visible but bounded. `passes=1` there if it matters.
-4. **Helper is not a service.** `dlssnr-helper start` must run after a reboot;
-   without it `dlssnr` fails open (logs, filter inert) rather than crashing, and
-   from `-5` that costs ~1 frame of latency instead of one timeout per frame.
-5. **The answer buffer is allocated per frame.** `dlssnr_proc_take_out` does a
-   14.7 MB `cuMemAlloc` (1280×720 proxy round-trip) per frame and the matching
-   `cuMemFree` lands on the VO thread. It works and stays inside the measured
-   cost, but it is the obvious next optimisation: a persistent ring buffer.
-6. **No P5 sample exists locally.** The P5 policy (native path, no filters) is
-   verified by construction — ICtCp has no correct YCbCr matrix in this chain —
-   not against real P5 content.
+1. **1080p48 with VSR + 2-pass NR is the stress case.** Presents ~95/s with
+   bounded drops; `passes=1` restores 144 fps.
+2. **Helper is not a systemd service.** `dlssnr-helper start` must be started
+   after a reboot (or auto-spawned by `nr-toggle.lua` / `vf_dlssnr`); without
+   it `dlssnr` fails open immediately on frame 1 via `SHM_HELPER_STATE` /
+   `SHM_QUIT` checks.
+3. **Native Win32 `dlssnr_helper.exe` caveat.** Upstream `DLSS5VKLayer/helper/main.cpp`
+   prepends `L"Z:"` to Wine paths; native Windows builds require a Win32-aware
+   helper build when using drive-letter `DLSSNR_SHM` paths.
 
 ## 8. Reproducing the build
 

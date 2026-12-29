@@ -1,122 +1,184 @@
 #!/usr/bin/python3
-
 """
 Usage: find-deps.py <binary> [<binary> ...]
 
-Finds (pacman/ALPM) dependencies for a binary or set of binaries based
-on dynamically linked libraries.
+Finds pacman/ALPM runtime dependencies for a binary or set of binaries based
+on direct DT_NEEDED entries (via readelf -d, resolved to on-disk paths via ldd).
 
 Self-contained: uses `pacman -Qqo` for ownership and one `pacman -Qi` dump
-for the dependency graph. Does not need pactree / pacman-contrib, which are
-not guaranteed to be installed at package() time.
+for the concrete dependency graph. Never traverses virtual Provides edges
+during pruning (preventing unsound drops such as nvidia-utils via opengl-driver
+or libpipewire via pipewire-jack).
 """
 
-import sys
 import os
-import subprocess
 import re
+import subprocess
+import sys
+
+# Packages whose host provider is rewritten to a virtual/generic dependency so
+# the resulting package installs cleanly across conflicting host flavours
+# (pipewire-jack vs jack2, zlib-ng-compat vs zlib). Virtualised roots must
+# NEVER prune other owners during transitive reduction.
+VIRTUAL_MAP = {
+    "jack": "libjack.so=0-64",
+    "jack2": "libjack.so=0-64",
+    "pipewire-jack": "libjack.so=0-64",
+    "zlib-ng-compat": "zlib",
+}
+
+NEEDED_RE = re.compile(r"\(NEEDED\).*\[([^\]]+)\]")
+LDD_RE = re.compile(r"^\s*(\S+)\s+=>\s+(\S+)\s+\(0x[0-9a-fA-F]+\)")
+FIELD_RE = re.compile(r"^([A-Z][A-Za-z ]*?)\s*:\s*(.*)$")
 
 
 def subprocess_get_lines(args, fail_okay=False):
     env = dict(os.environ)
-    env["LC_ALL"] = "C"  # pacman -Qi field names must stay parseable
+    env["LC_ALL"] = "C"
     try:
         output = subprocess.check_output(args, env=env, stderr=subprocess.DEVNULL)
-    except subprocess.CalledProcessError as e:
+    except subprocess.CalledProcessError as exc:
         if fail_okay:
-            output = e.output
+            output = exc.output
         else:
             raise
-    return output.decode().splitlines()
+    return output.decode("utf-8", errors="replace").splitlines()
 
 
-for var in ("LD_LIBRARY_PATH", "LD_PRELOAD"):  # otherwise fakeroot will interfere
-    os.environ.pop(var, None)
+def parse_needed(readelf_lines):
+    """Extract direct DT_NEEDED sonames from `readelf -d` output."""
+    return {m.group(1) for line in readelf_lines if (m := NEEDED_RE.search(line))}
 
-# Get the filenames of the libs we need
-ldd_output = subprocess_get_lines(["ldd"] + sys.argv[1:])
-regex = re.compile(r" => (.*) \(0x[0-9a-f]+\)$")
-libs = set(match.group(1) for match in map(regex.search, ldd_output) if match)
 
-# Figure out which packages own them
-owners = set()
-for lib in sorted(libs):
-    owners.update(subprocess_get_lines(
-        ["pacman", "--query", "--owns", "--quiet", lib], fail_okay=True))
-owners.discard("")
+def parse_ldd_map(ldd_lines):
+    """Map soname -> resolved filesystem path from `ldd` output."""
+    resolved = {}
+    for line in ldd_lines:
+        m = LDD_RE.match(line)
+        if m:
+            soname, path = m.group(1), m.group(2)
+            if path.startswith("/"):
+                resolved[soname] = path
+    return resolved
 
-# Dump every installed package once and build the dependency graph locally.
-# `pacman -Qi` separates records with a blank line and starts each field with
-# a word followed by ':'; continuation lines are indented.
-field_re = re.compile(r"^([A-Z][A-Za-z ]*?)\s*:\s*(.*)$")
-graph = {}
-provides = {}          # pkg -> set of unversioned names it provides
-provided_by = {}       # name -> set of packages providing it
-name = None
-field = None
-for line in subprocess_get_lines(["pacman", "--query", "--info"]):
-    if not line.strip():
-        name = field = None
-        continue
-    m = field_re.match(line)
-    if m:
-        field = m.group(1)
-        value = m.group(2).strip()
-        if field == "Name":
-            name = value
-            graph.setdefault(name, set())
-        elif field == "Depends On" and name:
-            graph[name].update(v for v in value.split() if v and v != "None")
-        elif field == "Provides" and name:
-            for tok in value.split():
-                if tok and tok != "None":
-                    pname = re.split(r"[<>=]", tok, maxsplit=1)[0]
-                    provides.setdefault(name, set()).add(pname)
-                    provided_by.setdefault(pname, set()).add(name)
-        continue
-    if field == "Depends On" and name:  # wrapped continuation line
-        graph[name].update(v for v in line.split() if v and v != "None")
 
-def dep_names(pkg):
-    """Unversioned dependency names of pkg.
+def parse_pacman_qi(lines):
+    """Parse `pacman -Qi` into (graph, provided_by), including wrapped lines."""
+    graph = {}
+    provided_by = {}
+    name = None
+    field = None
 
-    `pacman -Qi` writes soname dependencies as `libfoo.so=1-64 (pkg)`; the
-    parenthesised owner and the version constraint are not package names.
-    """
-    d = set()
+    def add_provides(pkg, tokens):
+        for tok in tokens:
+            if tok and tok != "None":
+                pname = re.split(r"[<>=]", tok, maxsplit=1)[0]
+                provided_by.setdefault(pname, set()).add(pkg)
+
+    for line in lines:
+        if not line.strip():
+            name = field = None
+            continue
+        m = FIELD_RE.match(line)
+        if m:
+            field = m.group(1)
+            value = m.group(2).strip()
+            if field == "Name":
+                name = value
+                graph.setdefault(name, set())
+            elif field == "Depends On" and name:
+                graph[name].update(v for v in value.split() if v and v != "None")
+            elif field == "Provides" and name:
+                add_provides(name, value.split())
+            continue
+        if not name:
+            continue
+        if field == "Depends On":
+            graph[name].update(v for v in line.split() if v and v != "None")
+        elif field == "Provides":
+            add_provides(name, line.split())
+
+    return graph, provided_by
+
+
+def concrete_dep_names(pkg, graph):
+    """Return concrete package-name dependencies of `pkg` present in `graph`."""
+    deps = set()
     for tok in graph.get(pkg, ()):
-        tok = re.sub(r"\(.*\)", "", tok)          # drop the owner hint
-        tok = tok.strip()
+        tok = re.sub(r"\(.*\)", "", tok).strip()
         if not tok:
             continue
-        d.add(re.split(r"[<>=]", tok, maxsplit=1)[0])
-    return d
+        dep = re.split(r"[<>=]", tok, maxsplit=1)[0]
+        if dep in graph:
+            deps.add(dep)
+    return deps
 
-# Everything reachable from another owner is redundant: pacman pulls it in
-# anyway. That is what pactree --unique used to prune.
-#
-# A dependency is satisfied either by a package of that name or by any package
-# that Provides it (jack2/pipewire-jack provide `jack`, and every shared library
-# dependency is satisfied by a `libfoo.so=...` provide), so both edges must be
-# walked. Pruning on literal names alone reported virtual dependencies as
-# missing and dragged in the wrong provider.
-def closure(start):
+
+def concrete_closure(start_pkgs, graph):
+    """Transitive closure over concrete package-name edges only (never virtuals)."""
     seen = set()
-    stack = list(start)
+    stack = list(start_pkgs)
     while stack:
         pkg = stack.pop()
-        if pkg in seen:
+        if pkg in seen or pkg not in graph:
             continue
         seen.add(pkg)
-        for dep in dep_names(pkg):
-            if dep in graph:
-                stack.append(dep)
-            elif dep in provided_by:
-                stack.extend(provided_by[dep])
+        stack.extend(concrete_dep_names(pkg, graph))
     return seen
 
-needed = set(owners)
-for pkg in owners:
-    needed.difference_update(closure(dep_names(pkg)) - {pkg})
 
-print(" ".join(sorted(needed)))
+def resolve_dependencies(owners, graph, virtual_map=None):
+    """Map host-specific providers and prune strictly redundant concrete deps.
+
+    Soundness invariants:
+      1. Virtualised packages (e.g. pipewire-jack -> libjack.so=0-64) are
+         remapped BEFORE pruning and do NOT contribute transitive edges, so
+         jack2 systems still receive explicit `libpipewire`.
+      2. Only concrete package-name edges (`dep in graph`) are traversed, so
+         virtual OR-dependencies like `opengl-driver` never prune `nvidia-utils`.
+    """
+    vmap = VIRTUAL_MAP if virtual_map is None else virtual_map
+    mapped = {str(vmap.get(pkg, pkg)) for pkg in owners if pkg}
+
+    needed = set(mapped)
+    for pkg in mapped:
+        if pkg not in graph:
+            continue
+        reachable = concrete_closure(concrete_dep_names(pkg, graph), graph) - {pkg}
+        needed.difference_update(reachable)
+
+    return sorted(needed)
+
+
+def main(argv=None):
+    args = sys.argv[1:] if argv is None else argv
+    if not args:
+        sys.exit("Usage: find-deps.py <binary> [<binary> ...]")
+
+    for var in ("LD_LIBRARY_PATH", "LD_PRELOAD"):
+        os.environ.pop(var, None)
+
+    direct_sonames = set()
+    for binary in args:
+        direct_sonames.update(parse_needed(subprocess_get_lines(["readelf", "-d", binary])))
+
+    ldd_map = parse_ldd_map(subprocess_get_lines(["ldd"] + list(args)))
+    libs = {ldd_map[so] for so in direct_sonames if so in ldd_map}
+
+    owners = set()
+    for lib in sorted(libs):
+        owners.update(
+            subprocess_get_lines(
+                ["pacman", "--query", "--owns", "--quiet", lib],
+                fail_okay=True,
+            )
+        )
+    owners.discard("")
+
+    graph, _ = parse_pacman_qi(subprocess_get_lines(["pacman", "--query", "--info"]))
+    print(" ".join(resolve_dependencies(owners, graph)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

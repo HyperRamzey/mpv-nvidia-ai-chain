@@ -1,23 +1,9 @@
 # ============================================================================
-# release.yml — build the Arch package and publish a GitHub release.
+# release.yml — build Arch (.pkg.tar.zst), Debian/Ubuntu 24.04 (.deb), and
+# Windows x86_64 (.zip) packages and publish a GitHub release.
 #
-# Local equivalent:
-#   cd ~/ai-video/build/arch
-#   BUILDDIR=~/ai-video/build/makepkg makepkg -f -e --noprepare --check
-#   sudo pacman -U mpv-dovi-vfx-git-*.pkg.tar.zst
-#
-# CI does a *cold* build from scratch in an Arch container:
-#   validate -> patch hash + patch dry-run against the pinned mpv commit
-#   build    -> pacman deps (incl. cuda/nvidia-utils) + makepkg --check
-#   release  -> attach package + patch + config + SHA256SUMS
-#
-# Triggers:
-#   * push a v* tag            -> release named after the tag
-#   * workflow_dispatch        -> release named v<pkgver>-<pkgrel>-<UTC>
-#
-# The build does not need a GPU: nvidia-utils only provides libcuda.so to link
-# against, and cuda provides cuda.h/nvrtc.h/libnvrtc.so.13. Nothing executes
-# CUDA at build time; `makepkg --check` runs mpv's own unit tests.
+# Reuses ci.yml via workflow_call as the `validate` gate (single source of
+# truth — zero duplicated checks).
 # ============================================================================
 
 name: release
@@ -35,115 +21,9 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
-env:
-  # Pinned upstream commit the patch was written against (also in PKGBUILD).
-  MPV_COMMIT: af46702b0501c33c3affee36bd0b2ea871528b83
-
 jobs:
-  # --------------------------------------------------------------------------
-  # validate: cheap integrity gates. Fails before a 40-minute build if the
-  # patch does not apply cleanly or PKGBUILD does not pin this exact patch.
-  # --------------------------------------------------------------------------
   validate:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Patch sha256 matches PKGBUILD
-        run: |
-          set -euo pipefail
-          sha="$(sha256sum vfx-filters.patch | cut -d' ' -f1)"
-          echo "patch sha256: $sha"
-          grep -q "$sha" PKGBUILD \
-            || { echo "::error::PKGBUILD does not pin the current patch sha256"; exit 1; }
-
-      # A stale pin in sha256sums only surfaces after makepkg has downloaded
-      # and cloned everything, i.e. minutes into the release build.
-      - name: Local sources match their sha256sums pins
-        run: python3 tools/check_pkgbuild_sums.py
-
-      - name: Patch applies to the pinned mpv commit
-        run: |
-          set -euo pipefail
-          git init -q /tmp/mpv
-          cd /tmp/mpv
-          git remote add origin https://github.com/mpv-player/mpv.git
-          git fetch -q --depth=1 origin "$MPV_COMMIT"
-          git checkout -q FETCH_HEAD
-          patch -Np1 --dry-run -i "$GITHUB_WORKSPACE/vfx-filters.patch"
-          echo "Patch applies cleanly to $(git rev-parse --short HEAD)"
-
-      # Mirrors ci.yml exactly. The extension and the native messaging host (and
-      # the shellcheck gate that covered them) live in
-      # https://github.com/HyperRamzey/mpv-ai-extension now.
-      - name: Python helpers compile
-        run: |
-          set -euo pipefail
-          python3 -m py_compile find-deps.py tools/*.py
-
-      - name: Filter and refresh-rate regressions
-        run: |
-          set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq lua5.1
-          python3 -m unittest discover -s tests -p 'test_*.py' -v
-          luac5.1 -p scripts/vfg-sync.lua
-          lua5.1 tests/vfg-sync-refresh.lua
-          luac5.1 -p scripts/beam-sim.lua
-          lua5.1 tests/beam-sim.lua
-          luac5.1 -p scripts/nr-toggle.lua
-          lua5.1 tests/nr-toggle.lua
-
-      - name: Beam shader headers are well formed
-        run: |
-          set -euo pipefail
-          shader=shaders/crt-beam-sim.glsl
-          known='//!(HOOK|BIND|PARAM|DESC|TYPE|MINIMUM|MAXIMUM)([[:space:]]|$)'
-          stray="$(grep -n '//!' "$shader" | grep -vE "$known" || true)"
-          if [ -n "$stray" ]; then
-            echo "$stray"
-            echo "::error::header marker on a non-header line"
-            exit 1
-          fi
-          first_hook="$(grep -n '//!HOOK' "$shader" | head -1 | cut -d: -f1)"
-          last_param="$(grep -n '//!PARAM' "$shader" | tail -1 | cut -d: -f1)"
-          if [ -n "$last_param" ] && [ "$last_param" -gt "$first_hook" ]; then
-            echo "::error::PARAM block after HOOK is rejected by libplacebo"
-            exit 1
-          fi
-          for name in subframes gain_vs_blur gamma scan_direction \
-                      raster_mod anti_retention slew transfer peak_nits \
-                      beam_headroom chroma_balance strength; do
-            grep -q "^//!PARAM $name$" "$shader" \
-              || { echo "::error::missing PARAM $name"; exit 1; }
-          done
-          echo "beam shader headers ok"
-
-      - name: ai.conf is a valid mpv config
-        run: |
-          set -euo pipefail
-          # Every non-comment line must be key=value; catches a broken profile
-          # before it reaches a release.
-          awk 'NF && $0 !~ /^[[:space:]]*#/ && $0 !~ /^[[:space:]]*\[.*\][[:space:]]*$/ && $0 !~ /=/ {print; bad=1} END{exit bad}' ai.conf
-          echo "ai.conf: $(grep -c '^\[' ai.conf) sections"
-
-      - name: Packaging inputs are present and valid
-        run: |
-          set -euo pipefail
-          bash -n packaging/deb/build-deb.sh
-          bash -n packaging/win/build-win.sh
-          bash -n packaging/mpv-ai
-          shellcheck -S warning packaging/deb/build-deb.sh packaging/win/build-win.sh packaging/mpv-ai
-          test -x packaging/deb/build-deb.sh
-          test -x packaging/win/build-win.sh
-          test -x packaging/mpv-ai
-          test -f packaging/win/mpv-ai.cmd
-          for f in ai.conf input.conf README.md LICENSE.md docs/CRT-BEAM.md \
-                   scripts/vfg-sync.lua scripts/nr-toggle.lua \
-                   scripts/beam-sim.lua shaders/crt-beam-sim.glsl; do
-            test -f "$f" || { echo "::error::missing $f"; exit 1; }
-          done
-          echo 'packaging inputs ok'
+    uses: ./.github/workflows/ci.yml
 
   # --------------------------------------------------------------------------
   # build: cold makepkg in an Arch container.
@@ -154,7 +34,7 @@ jobs:
     container:
       image: archlinux:base-devel
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Prepare container
         run: |
@@ -165,41 +45,27 @@ jobs:
           df -h / | tail -1
 
       - name: Restore ccache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .ccache
-          key: ccache-${{ env.MPV_COMMIT }}-${{ hashFiles('vfx-filters.patch', 'PKGBUILD') }}
+          key: ccache-${{ hashFiles('PKGBUILD', 'vfx-filters.patch') }}
           restore-keys: |
-            ccache-${{ env.MPV_COMMIT }}-
+            ccache-
 
       - name: Create builder
         run: |
           set -euo pipefail
-          # After the cache restore: the restored directory is owned by root,
-          # and ccache has to be able to write into it as the builder user.
           useradd -m builder
           echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
           mkdir -p .ccache
           chown -R builder:builder "$GITHUB_WORKSPACE"
           su builder -c "CCACHE_DIR='$GITHUB_WORKSPACE/.ccache' ccache -M 1G"
 
-      - name: Install makedepends
+      - name: Install build dependencies
         run: |
           set -euo pipefail
-          # Source the PKGBUILD only for its arrays; nothing executes.
           source ./PKGBUILD
-          pacman -S --noconfirm --needed "${makedepends[@]}" nvidia-utils
-          # makedepends covers what FFmpeg and the filters need, not every
-          # library mpv's meson probes for. The distro mpv package pulls
-          # exactly the set the official build is configured against
-          # (libxkbcommon, libxpresent, libsixel, libdisplay-info, ...), which
-          # is cheaper and more complete than chasing meson's requirements one
-          # failed cold build at a time. It does not change what gets linked:
-          # build() puts its own prefix ahead of the system pkg-config path, and
-          # check() asserts the result has no dynamic libav*/libplacebo.
-          pacman -S --noconfirm --needed mpv
-          # The package download cache doubles the disk footprint at the worst
-          # moment (cuda alone is 2.4 GiB compressed / 5.2 GiB installed).
+          pacman -S --noconfirm --needed "${makedepends[@]}" nvidia-utils mpv
           pacman -Scc --noconfirm
 
       - name: Build package
@@ -214,25 +80,28 @@ jobs:
           set -euo pipefail
           source ./PKGBUILD
           ver="${pkgver}-${pkgrel}"
+          cuda_ver="$(pacman -Q cuda 2>/dev/null | awk '{print $2}' || echo 'system')"
           mkdir -p dist
-          cp mpv-dovi-vfx-git-*.pkg.tar.zst dist/
+          # Copy only the main package (options=(!debug) prevents -debug emission,
+          # and this filter provides a second guard).
+          for pkg in mpv-dovi-vfx-git-*.pkg.tar.zst; do
+            case "$pkg" in
+              *-debug-*) continue ;;
+              *) cp "$pkg" dist/ ;;
+            esac
+          done
           cp vfx-filters.patch PKGBUILD mpv.install find-deps.py ai.conf \
-             input.conf dist/
-          # Flat on purpose: `gh release create` uploads each file by its
-          # basename, so dist/scripts/x.lua lands as x.lua. Keeping the
-          # subdirectories here made SHA256SUMS list ./scripts/x.lua, which
-          # no asset is named -- `sha256sum -c` then failed on four files.
+             input.conf LICENSE.md packaging/mpv-ai dist/
           cp scripts/vfg-sync.lua scripts/nr-toggle.lua \
              scripts/beam-sim.lua dist/
           cp shaders/crt-beam-sim.glsl dist/
           cat > dist/RELEASE_NOTES.md <<EOF
           ## mpv-dovi-vfx-git ${ver}
 
-          Built from $(printf '%s' "$GITHUB_SHA" | cut -c1-7) in CI: the Arch
-          package in \`archlinux:base-devel\` (CUDA 13.4), the Debian package
-          natively on Ubuntu 24.04 (CUDA 12.0 headers, system libnvrtc 12), and
-          the experimental Windows bundle in MSYS2 UCRT64 (CUDA 12.8
-          redistributables, static libplacebo/FFmpeg).
+          Built from $(printf '%s' "$GITHUB_SHA" | cut -c1-7) in CI:
+          - **Arch Linux** (\`archlinux:base-devel\`, CUDA \`${cuda_ver}\`)
+          - **Debian / Ubuntu 24.04** (native Noble build, static \`libdovi 3.5.0\`, \`wayland-protocols 1.50\` HDR + Noble 1.22 runtime compatibility)
+          - **Windows x86_64 portable bundle** (MSYS2 UCRT64, CUDA 12.9.2 NVRTC redistributables, experimental)
 
           | Component | Pin |
           | --- | --- |
@@ -241,95 +110,55 @@ jobs:
           | FFmpeg | \`${_ffmpegcommit}\` (${_ffmpegver}, static) |
           | VFX patch | \`$(sha256sum vfx-filters.patch | cut -d' ' -f1)\` |
 
-          ### Install
+          ### Install — Arch Linux
 
           \`\`\`sh
-          sudo pacman -U mpv-dovi-vfx-git-*.pkg.tar.zst
-          install -Dm644 ai.conf                   ~/.config/mpv/ai.conf
-          install -Dm644 input.conf                ~/.config/mpv/input.conf
-          install -Dm644 vfg-sync.lua      ~/.config/mpv/scripts/vfg-sync.lua
-          install -Dm644 nr-toggle.lua     ~/.config/mpv/scripts/nr-toggle.lua
-          install -Dm644 beam-sim.lua      ~/.config/mpv/scripts/beam-sim.lua
-          install -Dm644 crt-beam-sim.glsl \
-            ~/.config/mpv/shaders/crt-beam-sim.glsl
+          sudo pacman -U mpv-dovi-vfx-git-${ver}-x86_64.pkg.tar.zst
+          mpv-ai movie.mkv
           \`\`\`
 
-          Every asset is a flat file: the release upload uses basenames, so
-          \`scripts/vfg-sync.lua\` in the repository arrives as \`vfg-sync.lua\`
-          and \`shaders/crt-beam-sim.glsl\` as \`crt-beam-sim.glsl\`.
+          The package is turnkey: plain \`mpv\` stays untouched, while \`mpv-ai\`
+          loads \`/usr/share/mpv-dovi-vfx/ai.conf\` (or your \`~/.config/mpv/ai.conf\`),
+          the bundled Lua controllers, and the CRT beam shader without double-loading
+          user scripts. Installing this package replaces the distribution \`mpv\`
+          package while keeping libplacebo and FFmpeg statically linked inside mpv
+          so system FFmpeg/libplacebo libraries are never replaced.
 
-          ### Install - Debian / Ubuntu 24.04
+          ### Install — Debian / Ubuntu 24.04
 
           \`\`\`sh
           sudo apt install ./mpv-dovi-vfx_${pkgver//_/.}-${pkgrel}_amd64.deb
           mpv-ai movie.mkv
           \`\`\`
 
-          The .deb is turnkey: it installs the player, \`/etc/mpv/ai.conf\`,
-          \`/etc/mpv/input.conf\`, the Lua controllers, the beam shader and the
-          \`mpv-ai\` wrapper, so no per-user copying is needed. It replaces the
-          distribution \`mpv\` and \`libmpv2\` packages, which own the same files.
-          An NVIDIA driver providing \`libcuda.so.1\` is required and
-          \`libnvrtc12\` is pulled in automatically. The optional NVIDIA VFX SDK
-          libraries are still loaded from \`\$HOME/.local/lib/vsr-player\` at
-          runtime.
+          Installs \`/usr/bin/mpv\`, \`/usr/bin/mpv-ai\`, and shared assets in
+          \`/usr/share/mpv-dovi-vfx/\`. Links \`libdovi 3.5.0\` statically (zero
+          conflict with distro \`libdovi3\`) and enables native Wayland HDR
+          (\`wp_color_manager_v1\` / \`wp_color_representation_v1\`) while staying
+          ABI-compatible with Ubuntu 24.04's \`libwayland-client.so.0\` (1.22).
 
-          The Debian build uses Ubuntu's CUDA 12.0 toolkit. On Blackwell
-          (RTX 50xx) the NVRTC kernels need CUDA 12.8 or newer at runtime;
-          install NVIDIA's \`cuda-nvrtc-12-8\` if the filters report a JIT
-          failure.
+          ### Install — Windows portable bundle (experimental)
 
-          Noise reduction is off by default (\`dlssnr:passes=0\` is a true
-          passthrough); frame generation follows the display refresh through
-          \`scripts/vfg-sync.lua\`.
+          Download \`mpv-dovi-vfx-git-${ver}-win64.zip\`, extract anywhere, and run
+          \`mpv-ai.cmd\`. Forces \`--vo=gpu-next --gpu-api=vulkan\` for zero-copy
+          CUDA/Vulkan interop and bundles CUDA 12.9.2 NVRTC DLLs (with
+          \`LICENSE-NVIDIA-NVRTC.txt\`). NVIDIA Maxine VFX SDK DLLs are loaded at
+          runtime from \`vsr-player\\\` or \`NV_VIDEO_EFFECTS_PATH\`.
 
-          ### Install - Windows portable bundle (experimental, untested)
+          ### Key Shortcuts (Desktop-Safe)
 
-          Download \`mpv-dovi-vfx-git-*-win64.zip\`, extract it anywhere, and run
-          \`mpv-ai.cmd\`. The launcher forces \`--vo=gpu-next --gpu-api=vulkan\`
-          (mpv's CUDA interop is Vulkan-only) and loads
-          \`portable_config\ai.conf\`. The NVIDIA Maxine VFX SDK DLLs and the
-          DLSS NR helper are not bundled; the README's Windows section lists the
-          search paths (\`vsr-player\\\`, \`%LOCALAPPDATA%\\dlssnr\\\`,
-          \`NV_VIDEO_EFFECTS_PATH\`, \`DLSSNR_HELPER\`). This bundle is built by
-          \`packaging/win/build-win.sh\` in MSYS2 UCRT64 and has not been run on
-          a live Windows machine.
-
-          ### CRT beam simulator
-
-          \`scripts/beam-sim.lua\` and \`shaders/crt-beam-sim.glsl\` render a
-          phosphor beam at the end of the filter chain. k = display_hz /
-          sweep_hz: at or below 0.8x the refresh k is an integer (240->3,
-          165->2, 120->2); above it k is fractional so VFG can emit
-          display/k exactly. At 165 Hz with x6 frame generation that is
-          143.856 fps and k = 1.147 - one sweep every ~0.87 refresh, a narrow
-          dark arc crawling backwards instead of a 30 Hz band. Disabling the
-          beam restores every property it touched.
-
-          Brightness is conserved (Talbot-Plateau): the beam splits each pixel's
-          light into an intensity and an emission window so the sweep average
-          equals the source, which is what an HDR chain requires. Sharpness
-          comes from \`beam_headroom\` (flash above the tone-mapped peak)
-          instead of from dimming, and \`chroma_balance\` keeps one emission
-          window per pixel so colours do not fringe in motion.
-
-          | Key | Message | Effect |
+          | Key | Binding | Effect |
           | --- | --- | --- |
-          | \`Ctrl+Alt+b\` | \`beam toggle\` | enable or disable |
-          | \`Ctrl+Alt+v\` | \`beam status\` | MPRT, subframes, VFG |
-          | \`Alt+Shift+b\` | \`beam subframes <n>\` | pin subframes |
-          | \`Ctrl+Alt+g\` | \`beam gain <f>\` | clarity vs brightness |
-          | \`Ctrl+Alt+y\` | \`beam direction <n>\` | raster direction |
-          | — | \`beam sweep <hz>\` | target sweep, rebuilds k |
-          | — | \`beam k <n>\` | pin k directly (fractional allowed) |
-
-          \`docs/CRT-BEAM.md\` in the repository has the physics, the shader
-          parameters and the refresh-rate rules.
-
-          The package pins the exact mpv commit, the patch, and static
-          libplacebo + FFmpeg; nothing in the system is replaced. The VFX SDK
-          libraries are \`dlopen\`ed at runtime and are not part of this
-          package; without them mpv still plays normally.
+          | \`Ctrl+Alt+n\` | \`nr_toggle/dlssnr-toggle\` | Toggle DLSS 5 NR |
+          | \`Ctrl+Alt+p\` | \`nr_toggle/dlssnr-profile-cycle\` | Cycle NR profile |
+          | \`Ctrl+Alt+f\` | \`nr_toggle/vfg-toggle\` | Toggle Frame Gen (VFG) |
+          | \`Ctrl+Alt+q\` | \`vfg_sync/truehdr-toggle\` | Toggle TrueHDR |
+          | \`Ctrl+Alt+h\` | \`nr_toggle/dlssnr-status\` | DLSS 5 HUD overlay |
+          | \`Ctrl+Alt+b\` | \`beam_sim/beam-toggle\` | Toggle CRT Beam Sim |
+          | \`Ctrl+Alt+Shift+b\` | \`beam_sim/beam-subframes-cycle\` | Cycle subframes |
+          | \`Ctrl+Alt+w / Shift+w\` | \`beam_sim/beam-headroom-up/down\` | HDR beam headroom |
+          | \`Ctrl+Alt+x / Shift+x\` | \`beam_sim/beam-strength-up/down\` | Beam modulation depth |
+          | \`Ctrl+Alt+v\` | \`beam_sim/beam-status\` | Beam HUD status |
 
           ### Verify
 
@@ -338,13 +167,11 @@ jobs:
           mpv --version | head -1
           \`\`\`
           EOF
-          ( cd dist && find . -type f ! -name SHA256SUMS -print0 \
-              | sort -z | xargs -0 sha256sum > SHA256SUMS )
           ls -lh dist
           df -h / | tail -1
 
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+      - name: Upload Arch artifacts
+        uses: actions/upload-artifact@v7
         with:
           name: package
           path: dist/
@@ -352,17 +179,13 @@ jobs:
           if-no-files-found: error
 
   # --------------------------------------------------------------------------
-  # build-deb: the same pins, built natively on Ubuntu 24.04 and packaged as a
-  # .deb. PKGBUILD's prepare()/build()/check() are reused by
-  # packaging/deb/build-deb.sh, so both packages carry the same libplacebo,
-  # FFmpeg, patch and VFX filters. No GPU is needed: the CUDA driver stub is
-  # linked against, never executed.
+  # build-deb: native Ubuntu 24.04 .deb build via packaging/deb/build-deb.sh.
   # --------------------------------------------------------------------------
   build-deb:
     needs: validate
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Enable multiverse
         run: |
@@ -373,14 +196,10 @@ jobs:
       - name: Install build dependencies
         run: |
           set -euo pipefail
-          # The explicitly-enabled options of the pinned mpv/libplacebo/FFmpeg
-          # configs need the first block; the rest keeps meson's auto-detected
-          # features identical to the Arch build instead of silently dropping
-          # outputs on a bare runner.
           sudo apt-get install -y --no-install-recommends \
             build-essential meson ninja-build pkg-config git curl ca-certificates \
             python3-jinja2 python3-markupsafe \
-            libvulkan-dev libshaderc-dev liblcms2-dev libunwind-dev \
+            libvulkan-dev libshaderc-dev liblcms2-dev \
             libdav1d-dev libvpx-dev libssl-dev libxml2-dev \
             libffi-dev libexpat1-dev \
             libluajit-5.1-dev libdvbv5-dev libwayland-dev wayland-protocols \
@@ -398,33 +217,20 @@ jobs:
             libzstd-dev nvidia-cuda-toolkit
           df -h / | tail -1
 
-      - name: Restore cargo-c
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/bin/cargo-cbuild
-            ~/.cargo/bin/cargo-cinstall
-            ~/.cargo/bin/cargo-capi
-            ~/.cargo/bin/cargo-ctest
-          key: cargo-c-0.10.28-rust-stable
-
-      - name: Install Rust and cargo-c
+      - name: Install Rust and prebuilt cargo-c 0.10.28
         run: |
           set -euo pipefail
-          # libdovi 3.4.0 needs rustc >= 1.88 (noble ships 1.75). stable is
-          # used rather than the exact floor: cargo resolves dependency
-          # versions at build time and the newest ones may require more.
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
             | sh -s -- -y --profile minimal --default-toolchain stable
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           source "$HOME/.cargo/env"
-          if ! command -v cargo-cinstall >/dev/null 2>&1; then
-            # Noble's cargo-c 0.9.19 embeds cargo 0.82, whose manifest parser
-            # predates edition 2024 and rejects libdovi 3.4.0 outright:
-            #   failed to parse the `edition` key ... only supports 2015/2018/2021
-            # Build a current cargo-c with the rustup toolchain instead.
-            cargo install cargo-c --version 0.10.28
-          fi
+          # Prebuilt official static musl cargo-c 0.10.28 (~1 s vs ~6 min compile).
+          cargoc_url="https://github.com/lu-zero/cargo-c/releases/download/v0.10.28/cargo-c-x86_64-unknown-linux-musl.tar.gz"
+          cargoc_sha="debde8114216946e3f48cd8ec0c92e79734ec728baacd73e99d2889b56f18b3b"
+          curl -fL --retry 3 -o /tmp/cargo-c.tar.gz "$cargoc_url"
+          echo "$cargoc_sha  /tmp/cargo-c.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/cargo-c.tar.gz -C "$HOME/.cargo/bin"
+          rm -f /tmp/cargo-c.tar.gz
           cargo-cinstall --version
 
       - name: Build .deb
@@ -434,7 +240,7 @@ jobs:
           packaging/deb/build-deb.sh
 
       - name: Upload .deb
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: deb-package
           path: dist-deb/
@@ -442,8 +248,7 @@ jobs:
           if-no-files-found: error
 
   # --------------------------------------------------------------------------
-  # build-win: experimental portable Windows x86_64 build in MSYS2 UCRT64
-  # using packaging/win/build-win.sh. Not tested on live Windows.
+  # build-win: portable Windows x86_64 build in MSYS2 UCRT64.
   # --------------------------------------------------------------------------
   build-win:
     needs: validate
@@ -452,14 +257,12 @@ jobs:
       run:
         shell: msys2 {0}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: msys2/setup-msys2@v2
         with:
           msystem: UCRT64
-          update: false
-          # libplacebo's tools/glsl_preproc imports jinja2 while generating the
-          # shader sources, so the MinGW Python needs it at configure/build time.
+          update: true
           install: >-
             git curl unzip base-devel
             mingw-w64-ucrt-x86_64-toolchain
@@ -481,12 +284,18 @@ jobs:
             mingw-w64-ucrt-x86_64-libass
             mingw-w64-ucrt-x86_64-zimg
             mingw-w64-ucrt-x86_64-rubberband
+            mingw-w64-ucrt-x86_64-libarchive
+            mingw-w64-ucrt-x86_64-libjpeg-turbo
+            mingw-w64-ucrt-x86_64-uchardet
+            mingw-w64-ucrt-x86_64-libbluray
+            mingw-w64-ucrt-x86_64-libdvdnav
+            mingw-w64-ucrt-x86_64-libdvdread
 
       - name: Build Windows portable zip
         run: packaging/win/build-win.sh
 
       - name: Upload Windows bundle
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: win64-package
           path: dist-win/
@@ -494,30 +303,28 @@ jobs:
           if-no-files-found: error
 
   # --------------------------------------------------------------------------
-  # release: publish. Tag pushes use the tag; manual runs get a dated tag.
+  # release: merge artifacts, generate clean SHA256SUMS, publish idempotently.
   # --------------------------------------------------------------------------
   release:
     needs: [validate, build, build-deb, build-win]
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Download artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: dist
           pattern: "*"
           merge-multiple: true
 
-      - name: Regenerate SHA256SUMS over both packages
+      - name: Regenerate SHA256SUMS over all release assets
         run: |
           set -euo pipefail
-          # The Arch job writes a SHA256SUMS for its own artifact; the release
-          # must cover the .deb too, so it is rebuilt here over the merge.
           cd dist
-          rm -f SHA256SUMS
-          find . -maxdepth 1 -type f ! -name SHA256SUMS -print0 \
-            | sort -z | xargs -0 sha256sum > SHA256SUMS
+          rm -f SHA256SUMS ./*.sha256
+          mapfile -t files < <(find . -maxdepth 1 -type f ! -name SHA256SUMS ! -name '*.sha256' -printf '%f\n' | sort)
+          sha256sum "${files[@]}" > SHA256SUMS
           cat SHA256SUMS
 
       - name: Resolve tag
@@ -533,20 +340,19 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "releasing $tag"
 
-      - name: Publish release
+      - name: Publish release (idempotent)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ steps.tag.outputs.tag }}
         run: |
           set -euo pipefail
           tag="$RELEASE_TAG"
-          # Every file in dist/ is an asset, including scripts/vfg-sync.lua;
-          # dist/scripts itself must not be passed (gh tries to upload the
-          # directory and fails). SHA256SUMS goes last so the list stays sorted.
-          mapfile -t assets < <(find dist -type f ! -name SHA256SUMS | sort)
+          mapfile -t assets < <(find dist -maxdepth 1 -type f ! -name SHA256SUMS ! -name '*.sha256' | sort)
           assets+=("dist/SHA256SUMS")
-          # A tag push already created the tag; a manual run needs one.
-          if ! git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release edit "$tag" --title "$tag" --notes-file dist/RELEASE_NOTES.md
+            gh release upload "$tag" --clobber "${assets[@]}"
+          elif ! git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
             gh release create "$tag" --target "$GITHUB_SHA" --title "$tag" \
               --notes-file dist/RELEASE_NOTES.md "${assets[@]}"
           else

@@ -10,15 +10,6 @@
 #   scripts/grab-sources.sh 'shaders/*'        # restrict to path patterns
 #   scripts/grab-sources.sh --numbers          # prefix every line with its line number
 #   scripts/grab-sources.sh --out bundle.txt   # write a file instead of the clipboard
-#
-# Selection is from `git ls-files`, so nothing untracked and nothing under build/ is
-# ever included — `git add` a new file before bundling it. --fork adds the files the
-# mpv fork reports as modified or added against its own HEAD, so a reviewer sees the
-# local C changes without pasting all of mpv; the default is the makepkg build tree
-# (build/makepkg/mpv-dovi-vfx-git/src/mpv), not the older build/src/mpv staging
-# checkout, which lags the shipped patch. Binaries and files over 2 MB are skipped
-# with a note on stderr. Order is stable: shaders, scripts, tests, tools, docs, the
-# filter patch, then build/package files, then prose.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -26,7 +17,6 @@ root=$(pwd)
 
 max_bytes=$((2 * 1024 * 1024))
 out=""
-to_clipboard=1
 numbers=0
 stat_only=0
 mode="all"
@@ -44,9 +34,9 @@ while (($#)); do
         --fork) fork=1 ;;
         --fork-dir) shift; fork_dir="${1:?--fork-dir needs a path}"; fork=1 ;;
         --numbers) numbers=1 ;;
-        --out) shift; out="${1:?--out needs a path}"; to_clipboard=0 ;;
+        --out) shift; out="${1:?--out needs a path}" ;;
         -h | --help)
-            sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         -*)
@@ -58,16 +48,12 @@ while (($#)); do
     shift
 done
 
-# Extension sets. glsl and lua are the chain itself; c/h and patch are the mpv
-# fork; sh and py are tooling; conf and the no-extension package files are build
-# configuration a reviewer needs next to the code.
-code_exts=(glsl lua c h sh py conf patch)
+code_exts=(glsl lua c h sh py conf patch cmd)
 doc_exts=(md)
 data_exts=(json yml yaml)
-# Files with no extension that still belong to the project.
-name_allowlist=(PKGBUILD mpv.install LICENSE LICENSE.GPL LICENSE.LGPL Copyright NOTICE)
+code_allowlist=(PKGBUILD mpv.install mpv-ai)
+doc_allowlist=(LICENSE LICENSE.GPL LICENSE.LGPL Copyright NOTICE)
 
-# What a path must match to be selected, given the mode. Built once.
 wanted=()
 case "$mode" in
     code)
@@ -84,8 +70,6 @@ if ((data)); then
     for e in "${data_exts[@]}"; do wanted+=("*.$e"); done
 fi
 
-# Order groups explicitly rather than alphabetically: a reviewer reads the shader,
-# then the script that drives it, then the tests, then the docs, then the fork patch.
 order_groups=(
     "shaders/"
     "scripts/"
@@ -94,10 +78,11 @@ order_groups=(
     "docs/"
     "vfx-filters.patch"
     "PKGBUILD"
+    "mpv.install"
+    "packaging/"
     "input.conf"
     "ai.conf"
     "find-deps.py"
-    "mpv.install"
     "README.md"
     ".github/"
 )
@@ -105,7 +90,6 @@ order_groups=(
 mapfile -t tracked < <(git ls-files)
 
 in_group() {
-    # Is $1 in the same order group as $2? Exact file, or under the directory.
     local path="$1" group="$2"
     case "$group" in
         */) [[ "${path#"$group"}" != "$path" ]] ;;
@@ -114,14 +98,18 @@ in_group() {
 }
 
 matches_ext() {
-    local path="$1" e
+    local path="$1" e allowed base="${1##*/}"
     for e in "${wanted[@]}"; do
-        # shellcheck disable=SC2053  # right-hand side is a pattern on purpose
+        # shellcheck disable=SC2053
         [[ "$path" == $e ]] && return 0
     done
+    if [[ "$mode" != "docs" ]]; then
+        for allowed in "${code_allowlist[@]}"; do
+            [[ "$base" == "$allowed" ]] && return 0
+        done
+    fi
     if [[ "$mode" != "code" ]]; then
-        local base="${path##*/}"
-        for allowed in "${name_allowlist[@]}"; do
+        for allowed in "${doc_allowlist[@]}"; do
             [[ "$base" == "$allowed" ]] && return 0
         done
     fi
@@ -136,8 +124,6 @@ for group in "${order_groups[@]}"; do
         picked+=("$f")
     done
 done
-# Anything tracked that no group claims still belongs in the bundle; dropping it
-# silently would hand a reviewer a tree that looks complete and is not.
 for f in "${tracked[@]}"; do
     claimed=0
     for group in "${order_groups[@]}"; do
@@ -150,7 +136,6 @@ for f in "${tracked[@]}"; do
     matches_ext "$f" && picked+=("$f")
 done
 
-# Optional pattern restriction, matched with the shell's own globbing.
 if ((${#patterns[@]})); then
     filtered=()
     for f in "${picked[@]}"; do
@@ -162,21 +147,20 @@ if ((${#patterns[@]})); then
     picked=("${filtered[@]}")
 fi
 
-# --fork: the mpv tree keeps its own git history, so its "sources" are the files
-# it reports as modified or added against HEAD. Whole mpv is far too big to paste.
 fork_head=""
 declare -a fork_picked=()
 if ((fork)); then
     if [[ -z "$fork_dir" ]]; then
-        for cand in "$root/../build/makepkg/mpv-dovi-vfx-git/src/mpv" \
-                    "$root/../build/src/mpv"; do
+        for cand in "$root/../build/makepkg-r15/mpv-dovi-vfx-git/src/mpv" \
+                    "$root/../build/makepkg/mpv-dovi-vfx-git/src/mpv" \
+                    "$root/../build/work-r15/mpv"; do
             if [[ -d "$cand" ]]; then
                 fork_dir=$cand
                 break
             fi
         done
     fi
-    fork_dir=${fork_dir:-"$root/../build/src/mpv"}
+    fork_dir=${fork_dir:-"$root/../build/work-r15/mpv"}
     if [[ ! -d "$fork_dir" ]]; then
         echo "fork dir not found: $fork_dir" >&2
         exit 2
@@ -187,15 +171,12 @@ if ((fork)); then
         status=${line:0:2}
         path=${line:3}
         [[ "$status" == *D* ]] && continue
-        # patch(1) backups and rejects are not source and only confuse a reviewer.
         case "$path" in *.orig | *.rej) continue ;; esac
         [[ -f "$fork_dir/$path" ]] || continue
         fork_picked+=("$path")
     done < <(git -C "$fork_dir" status --porcelain)
 fi
 
-# Drop unreadable, binary and oversized files, saying so on stderr. final holds
-# "display|realpath" pairs so fork files can be labelled with their tree.
 final=()
 skipped=0
 add_final() {
@@ -271,8 +252,6 @@ emit() {
     else
         cat "$real"
     fi
-    # A trailing newline per file keeps the last line of one file from running into
-    # the banner of the next when this is pasted into a fixed-width viewer.
     printf '\n'
 }
 
@@ -302,21 +281,14 @@ if [[ -n "$out" ]]; then
     exit 0
 fi
 
-if ((to_clipboard)); then
-    {
-        header
-        for entry in "${final[@]}"; do emit "${entry%%|*}" "${entry#*|}"; done
-    } | if command -v wl-copy >/dev/null 2>&1 && [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
-        wl-copy
-    elif command -v xclip >/dev/null 2>&1; then
-        xclip -selection clipboard
-    else
-        echo "no wl-copy or xclip found; writing sources-bundle.txt instead" >&2
-        cat >sources-bundle.txt
-    fi
+{
+    header
+    for entry in "${final[@]}"; do emit "${entry%%|*}" "${entry#*|}"; done
+} | if command -v wl-copy >/dev/null 2>&1 && [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
+    wl-copy
+elif command -v xclip >/dev/null 2>&1; then
+    xclip -selection clipboard
 else
-    {
-        header
-        for entry in "${final[@]}"; do emit "${entry%%|*}" "${entry#*|}"; done
-    } | cat
+    echo "no wl-copy or xclip found; writing sources-bundle.txt instead" >&2
+    cat >sources-bundle.txt
 fi

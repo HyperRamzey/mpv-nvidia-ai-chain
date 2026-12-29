@@ -1,16 +1,61 @@
 #!/bin/sh
-# mpv-ai — packaged entry point for the NVIDIA VFX chain.
+# mpv-ai — turnkey launcher for the NVIDIA VFX AI chain.
 #
-# The system-wide profile lives in /etc/mpv/ai.conf (installed by the package)
-# and pulls in the Lua scripts from /etc/mpv/scripts. --profile=ai is kept
-# explicit so the chain also works when the config is loaded through --include
-# from a different config directory.
+# Resolution order:
+#   1. $MPV_AI_CONF (if set)
+#   2. ${XDG_CONFIG_HOME:-$HOME/.config}/mpv/ai.conf (user override)
+#   3. /usr/share/mpv-dovi-vfx/ai.conf (package default)
+#   4. /etc/mpv/ai.conf (legacy install fallback)
+#
+# Bundled Lua controllers in /usr/share/mpv-dovi-vfx/scripts/ are appended via
+# --script= ONLY when not already present in the user's mpv scripts directory,
+# keeping plain `mpv` completely untouched and avoiding double-loaded scripts.
 set -eu
 
-conf="${MPV_AI_CONF:-/etc/mpv/ai.conf}"
+cfg_dir="${XDG_CONFIG_HOME:-$HOME/.config}/mpv"
+share_dir="/usr/share/mpv-dovi-vfx"
+
+if [ -n "${MPV_AI_CONF:-}" ]; then
+    conf="$MPV_AI_CONF"
+elif [ -r "$cfg_dir/ai.conf" ]; then
+    conf="$cfg_dir/ai.conf"
+elif [ -r "$share_dir/ai.conf" ]; then
+    conf="$share_dir/ai.conf"
+elif [ -r "/etc/mpv/ai.conf" ]; then
+    conf="/etc/mpv/ai.conf"
+else
+    echo "mpv-ai: ai.conf not found; reinstall mpv-dovi-vfx" >&2
+    exit 1
+fi
+
 [ -r "$conf" ] || {
-    echo "mpv-ai: $conf is missing; reinstall mpv-dovi-vfx" >&2
+    echo "mpv-ai: $conf is not readable" >&2
     exit 1
 }
 
-exec /usr/bin/mpv --include="$conf" --profile=ai "$@"
+set -- --include="$conf" --profile=ai "$@"
+
+# Attach bundled scripts only if not already installed in user/system auto-load dirs.
+for script in vfg-sync.lua nr-toggle.lua beam-sim.lua; do
+    if [ -r "$share_dir/scripts/$script" ] \
+        && [ ! -e "$cfg_dir/scripts/$script" ] \
+        && [ ! -e "/etc/mpv/scripts/$script" ]; then
+        set -- "--script=$share_dir/scripts/$script" "$@"
+    fi
+done
+
+# Use bundled keybindings when the user has not provided their own input.conf.
+if [ ! -e "$cfg_dir/input.conf" ] \
+    && [ ! -e "/etc/mpv/input.conf" ] \
+    && [ -r "$share_dir/input.conf" ]; then
+    set -- "--input-conf=$share_dir/input.conf" "$@"
+fi
+
+if [ "${MPV_AI_NO_SYSTEMD:-0}" != "1" ] \
+    && [ -n "${XDG_RUNTIME_DIR:-}" ] \
+    && [ -S "$XDG_RUNTIME_DIR/systemd/private" ] \
+    && command -v systemd-run >/dev/null 2>&1; then
+    exec systemd-run --user --scope --quiet -p CPUWeight=200 /usr/bin/mpv "$@"
+fi
+
+exec /usr/bin/mpv "$@"

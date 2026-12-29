@@ -38,13 +38,17 @@ terms.
   `Copyright`, `LICENSE.GPL` and `LICENSE.LGPL` are installed with the package
   under `/usr/share/licenses/mpv-dovi-vfx-git/`.
 
-* NVIDIA SDK type declarations — the CUDA filters declare the small set of
-  C-compatible structures and constants they need from NVIDIA's Video Effects
-  SDK (`nvCVImage.h`, `nvVideoEffects.h`) so they can be compiled without the
-  SDK headers and call the driver-provided libraries at runtime. NVIDIA's
-  headers and libraries are **not** redistributed here; the SDK and driver are
-  NVIDIA Corporation's, shipped with `nvidia-utils`. NVIDIA's own notice for
-  that SDK is:
+* NVIDIA SDK & Windows NVRTC redistributables — the CUDA filters declare the
+  small set of C-compatible structures and constants they need from NVIDIA's
+  Video Effects SDK (`nvCVImage.h`, `nvVideoEffects.h`) so they can be compiled
+  without the SDK headers and call the runtime libraries via `dlopen()` /
+  `LoadLibraryExW()`. The NVIDIA Maxine VFX SDK libraries (`libVideoFX.so`,
+  `NVVideoEffects.dll`, etc.) are **not** redistributed here. On Linux,
+  `libnvrtc` comes from the distribution `cuda` / `libnvrtc` package; on
+  Windows, the portable release archive bundles NVIDIA's official CUDA 12.9.2
+  NVRTC runtime DLLs (`nvrtc64_120_0.dll`, `nvrtc-builtins64_129.dll`) along
+  with NVIDIA's `LICENSE-NVIDIA-NVRTC.txt` under the NVIDIA CUDA Toolkit End
+  User License Agreement. NVIDIA's own notice for the VFX SDK is:
 
   ```
   Copyright 1993-2020 NVIDIA Corporation.  All rights reserved.
@@ -95,6 +99,10 @@ of this repository and each keeps its own license:
 | nv-codec-headers | MIT |
 | glad | MIT |
 | fast_float | Apache-2.0 OR MIT |
+| Vulkan-Headers | Apache-2.0 OR MIT |
+| libdovi (Debian static build) | MIT |
+| wayland / wayland-protocols (Debian build) | MIT |
+| CUDA 12.9.2 NVRTC redistributables (Windows portable zip) | NVIDIA CUDA Toolkit EULA (`LICENSE-NVIDIA-NVRTC.txt`) |
 
 ### GNU General Public License version 2
 

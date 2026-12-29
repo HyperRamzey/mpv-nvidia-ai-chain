@@ -1,34 +1,32 @@
 pre_install() {
   cat <<'EOF'
-NOTE: mpv-dovi-vfx-git carries five extra filters that are dlopen()-based,
-      not linked into the binary:
+NOTE: mpv-dovi-vfx-git carries five CUDA/VFX filters that dlopen() the NVIDIA
+      VFX SDK at runtime:
 
-        hwup     upload CUDA/NVDEC frames to a CUDA device buffer
-        vsr      NVIDIA NGX VideoSuperRes (AI upscale)
-        truehdr  NVIDIA NGX TrueHDR (SDR -> HDR10)
-        vfg      NVIDIA VideoFrameGeneration (frame interpolation)
+        hwup     upload frames to a shared CUDA context
+        vsr      NVIDIA NGX VideoSuperRes (AI upscale, scale=auto viewport-adaptive)
+        truehdr  NVIDIA NGX TrueHDR (SDR -> HDR10, auto-synced to HDR targets)
+        vfg      NVIDIA VideoFrameGeneration (frame interpolation + scene-cut)
         dlssnr   DLSS 5 Neural Render (NGX feature 18, via dlssnr-helper)
 
-      They need the NVIDIA VFX SDK runtime. The loader looks for it in
-      $HOME/.local/lib/vsr-player and enables the filters when it is present;
-      when it is missing, mpv still runs normally and the filters just error
-      out on first use.
+      Turnkey launcher:
+        mpv-ai <file>
+
+      Plain `mpv` stays untouched; `mpv-ai` loads `/usr/share/mpv-dovi-vfx/ai.conf`
+      (or `~/.config/mpv/ai.conf` if present), the bundled Lua controllers, and
+      the CRT beam shader without double-loading user scripts.
+
+      The VFX loader searches $NV_VIDEO_EFFECTS_PATH and $HOME/.local/lib/vsr-player.
+      When the SDK is absent, mpv still plays normally and VFX filters fail open.
 
       Required runtime pieces:
-        - 'nvidia-utils' (libcuda.so.1) and 'cuda' (libnvrtc.so.13) — hard
-          package dependencies linked into mpv
-        - an RTX GPU with the NGX models for VSR / TrueHDR / VFG
+        - 'nvidia-utils' (libcuda.so.1) and 'cuda' (libnvrtc.so) — package deps
+        - an RTX GPU with the NVIDIA VFX SDK runtime for VSR / TrueHDR / VFG
+        - NVDEC decode (--hwdec=nvdec, set by `mpv-ai`)
 
-      The AI chain must decode through NVDEC (--hwdec=nvdec). With
-      --hwdec=vulkan the frames cannot be uploaded to CUDA and hwup disables
-      the whole chain.
-
-      dlssnr is the one filter that needs a second process: the shared-memory
-      server 'dlssnr-helper' must be running (~/.local/bin/dlssnr-helper start,
-      and a reboot stops it). Without it the NR filter logs and fails open,
-      it does not crash playback.
-
-      The Dolby Vision P7/P8 path is unaffected and needs no extra runtime.
+      dlssnr requires 'dlssnr-helper' (~/.local/bin/dlssnr-helper start); when
+      stopped or missing it fails open without crashing playback.
+      Dolby Vision P5/P7 FEL/P8 works out of the box with no extra runtime.
 EOF
 }
 
@@ -36,10 +34,8 @@ pre_upgrade() {
   if pacman -Q mpv-dovi-git >/dev/null 2>&1; then
     cat <<'EOF'
 NOTE: this package replaces mpv-dovi-git: the same static libplacebo/FFmpeg
-      DoVi stack, plus the NVIDIA VFX filters. mpv and libplacebo are pinned to
-      the exact commits in _mpvcommit/_lpcommit in the PKGBUILD, which is why
-      the version string carries a git hash. Your ~/.config/mpv/mpv.conf keeps
-      working unchanged.
+      DoVi stack, plus the NVIDIA VFX filters and the turnkey `mpv-ai` launcher.
+      Your ~/.config/mpv/mpv.conf keeps working unchanged.
 EOF
   fi
 }

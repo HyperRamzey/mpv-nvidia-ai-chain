@@ -2,14 +2,10 @@
 """
 Check every local file in a PKGBUILD's source=() against its sha256sums pin.
 
-makepkg only discovers a stale pin once it has downloaded (or cloned) the
-whole source list, which is after a release build has already started. This
-runs in milliseconds and catches the case that actually happened: a tracked
-file was edited and its hash was never re-pinned.
-
-Local files are the source entries that name a file in this directory and are
-not URLs or VCS checkouts; those have no hash to check ('SKIP') or a remote
-one (the tar.xz downloads, which are not in the repository).
+Fails loudly on:
+  - mismatched source=() / sha256sums=() lengths
+  - missing or typoed committed local source files (never silently skips them)
+  - stale sha256sums pins
 
 Usage: check_pkgbuild_sums.py [PKGBUILD]
 """
@@ -42,48 +38,79 @@ def sha256_of(path):
 
 def array(text, name):
     """Return the quoted entries of a bash array assignment, expansion-free."""
-    pattern = rf"^{name}=\((.*?)^\)"
-    m = re.search(pattern, text, re.S | re.M)
+    m = re.search(rf"^{name}=\(", text, re.M)
     if not m:
         sys.exit(f"check_pkgbuild_sums: no {name}=() array in the PKGBUILD")
-    start = m.start(1)
+    start = m.end()
+    in_sq = False
+    in_dq = False
+    in_comment = False
+    end = -1
+    i = start
+    while i < len(text):
+        ch = text[i]
+        if in_comment:
+            if ch == "\n":
+                in_comment = False
+        elif in_sq:
+            if ch == "'":
+                in_sq = False
+        elif in_dq:
+            if ch == "\\" and i + 1 < len(text):
+                i += 1
+            elif ch == '"':
+                in_dq = False
+        else:
+            if ch == "#":
+                in_comment = True
+            elif ch == "'":
+                in_sq = True
+            elif ch == '"':
+                in_dq = True
+            elif ch == ")":
+                end = i
+                break
+        i += 1
+    if end < 0:
+        sys.exit(f"check_pkgbuild_sums: unterminated {name}=() array in the PKGBUILD")
     entries = []
-    # Line numbers, so a parse failure can name the line like makepkg does.
     line = text[:start].count("\n") + 1
-    for raw in m.group(1).splitlines():
+    for raw in text[start:end].splitlines():
         body = raw.strip()
         if body:
             try:
-                # comments=True strips a trailing comment but keeps a '#'
-                # inside quotes, so "git+...#commit=x" survives.
                 parts = shlex.split(body, comments=True)
             except ValueError:
-                sys.exit(f"check_pkgbuild_sums: cannot parse {name} "
-                         f"line {line}: {body}")
+                sys.exit(
+                    f"check_pkgbuild_sums: cannot parse {name} line {line}: {body}"
+                )
             entries.extend((p, line) for p in parts)
         line += 1
     return entries
 
 
-def main():
-    path = sys.argv[1] if len(sys.argv) > 1 else "PKGBUILD"
+def check_pkgbuild(path):
     root = os.path.dirname(os.path.abspath(path)) or "."
     text = read_text(path)
 
     sources = array(text, "source")
     sums = [s for s, _ in array(text, "sha256sums")]
     if len(sources) != len(sums):
-        sys.exit("check_pkgbuild_sums: source=() and sha256sums=() differ in "
-                 f"length ({len(sources)} vs {len(sums)})")
+        sys.exit(
+            "check_pkgbuild_sums: source=() and sha256sums=() differ in "
+            f"length ({len(sources)} vs {len(sums)})"
+        )
 
     checked = failed = 0
-    for (src, _line), want in zip(sources, sums, strict=True):
-        src = src.split("::")[-1]          # name::url form
+    for (raw_src, line), want in zip(sources, sums, strict=True):
+        src = raw_src.split("::")[-1]
         if src.startswith(VCS + URL):
             continue
         fpath = os.path.join(root, src)
         if not os.path.isfile(fpath):
-            continue                       # downloaded asset, not committed
+            print(f"  {src}: MISSING (line {line}, expected at {fpath})")
+            failed += 1
+            continue
         if want == "SKIP":
             print(f"  {src}: SKIP")
             continue
@@ -96,11 +123,19 @@ def main():
             print(f"  {src}: Passed")
 
     if failed:
-        print(f"check_pkgbuild_sums: {failed} stale pin(s); "
-              "re-pin sha256sums in the PKGBUILD")
+        print(
+            f"check_pkgbuild_sums: {failed} failed/missing local source(s); "
+            "fix source=() / sha256sums=() in the PKGBUILD"
+        )
         return 1
     print(f"check_pkgbuild_sums: {checked} local source(s) match their pins")
     return 0
+
+
+def main(argv=None):
+    args = sys.argv[1:] if argv is None else argv
+    path = args[0] if args else "PKGBUILD"
+    return check_pkgbuild(path)
 
 
 if __name__ == "__main__":

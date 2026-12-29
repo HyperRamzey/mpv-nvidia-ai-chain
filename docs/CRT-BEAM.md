@@ -57,25 +57,22 @@ average* over a sweep is what must be conserved.
 
 So this port splits the two, and the split is why brightness survives:
 
-- `beam_headroom` (PQ only, default `1.0`) — how far **above** `peak_nits` the
-  beam may flash. `1.0` never exceeds the tone-mapped peak; `1.5` flashes at
-  1.5x for 2/3 of the persistence; average nits unchanged either way. On an OLED
-  with a 630-nit tone-map target and ~1000-nit small-window peak, `1.5` is the
-  useful setting. SDR is pinned to `1.0`: 8-bit output cannot represent anything
-  above its own white.
-- `gain_vs_blur` (default `1.0`) — scales the intensity the beam is allowed to
-  use. Above `1.0` it caps how much of `beam_headroom` is spent, so with
-  `beam_headroom > 1` it lowers the peak flash load at unchanged average
-  brightness. Below `1.0` it takes the intensity *under* the tone-mapped peak:
-  pixels brighter than it emit at that level for the full sweep, so they dim and
-  their persistence grows to the sweep length. The value is deliberately not
-  clamped back up to `1.0`; that clamp made the knob a no-op whenever
-  `beam_headroom` was at its default.
+- `beam_headroom` (HDR PQ/scRGB only, default `1.0`, clamped `<= 10000 nits`) —
+  how far **above** `peak_nits` the beam may flash. `1.0` never exceeds the
+  tone-mapped peak; `1.5` flashes at 1.5x for 2/3 of the persistence; average
+  nits unchanged either way. SDR and HLG pin `max_flash = 1.0`.
+- `gain_vs_blur` (range `0.01..1.0`, default `1.0`) — caps the peak flash
+  ceiling at `gain_vs_blur * max_flash * peak_nits`. At `1.0` every pixel keeps
+  exact source brightness; lowering it below `1.0` reduces peak flash load so
+  ONLY highlights above `gain_vs_blur * max_flash * peak_nits` dim while shadows
+  and midtones keep exact Talbot-Plateau average luminance.
 
-Persistence at headroom `H`: `MPRT = min(subframes, p * subframes / H)`
-refreshes. The time average equals the source while `p <= H`; `H >= 1` keeps
-that for every pixel, and `H < 1` (from `gain_vs_blur`) is the one deliberate
-dimming mode.
+In HDR (PQ / scRGB), `h_px` smoothly transitions from SDR diffuse white (203
+nits) to `peak_nits` (`mix(diffuse, 1.0, mc) * max_flash`), capped by
+`gain_vs_blur * max_flash` and ST.2084's 10,000-nit ceiling, so every pixel in
+`0..peak_nits` gets genuine MPRT compression (`emit < subframes`) while dark
+faces avoid harsh peak flashes. `scripts/beam-sim.lua`'s `mprt()` mirrors this
+formula identically.
 
 ## One deliberate deviation
 
@@ -341,13 +338,14 @@ state restore) and fails on all of them.
   `--glsl-shaders=~~/shaders/...` fails with `Failed to open shaders/...`.
 - `frame-step` renders two frames per invocation, so step-based measurements read
   2 beam steps at a time. Not a shader bug, but it will mislead a test.
-- The fork's `PREV` binding is not resolved at run time in the installed build:
-  libplacebo logs `Skipping hook due to no texture named 'PREV'` and drops the
-  whole pass, so a shader that binds it silently does nothing. The current
-  shader therefore reuses `HOOKED` for the previous-sweep interval (only cost:
-  the reference's bottom-edge correction on fast motion). Restore `PREV` when
-  the bind path is fixed; verify with `--msg-level=vo/gpu-next=trace` that no
-  `Skipping hook` line appears.
+- Unpatched upstream libplacebo resets user-shader pass textures each frame and
+  does not expose a multi-sweep `PREV` history texture at `HOOK OUTPUT`. All
+  three sweep-overlap intervals (`tube_frame - k`, `tube_frame`, `tube_frame + k`)
+  therefore sample `HOOKED`, conserving Talbot-Plateau light across the raster.
+- `scripts/beam-sim.lua` auto-detects `sdr`, `pq`, `hlg`, and `scrgb` (Windows
+  HDR linear float16 with wide-gamut negative channels preserved) plus TV
+  limited-range (`levels_limited=1`, 16..235/255) and SDR `gamma`, and enables
+  `temporal-dither=yes` on OLED (`anti_retention=0`) while active.
 
 ## Environment note
 
