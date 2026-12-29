@@ -218,17 +218,20 @@ build() {
     LDFLAGS=$(_strip_lto "${LDFLAGS:-}")
     if command -v ld.lld >/dev/null 2>&1 && _linker_works -fuse-ld=lld; then
       ld_fast="-fuse-ld=lld -Wl,--thinlto-cache-dir=$srcdir/thinlto-cache"
+      export CC_LD=lld CXX_LD=lld
     elif command -v mold >/dev/null 2>&1 && _linker_works -fuse-ld=mold; then
       ld_fast='-fuse-ld=mold'
+      export CC_LD=mold CXX_LD=mold
     fi
     lp_lto_args=(-Db_lto=true -Db_lto_mode=thin)
     mpv_lto_args=(-Db_lto=true -Db_lto_mode=thin)
     ffmpeg_lto_args=(--toolchain=llvm --enable-lto=thin)
-  elif [[ "${LDFLAGS:-}" != *-fuse-ld=* ]] \
+  elif [[ "${LDFLAGS:-}" != *-fuse-ld=* && -z "${CC_LD:-}" && -z "${CXX_LD:-}" ]] \
       && command -v mold >/dev/null 2>&1 \
       && _linker_works -fuse-ld=mold; then
     ld_fast='-fuse-ld=mold'
-    msg 'Using mold linker (-fuse-ld=mold)'
+    export CC_LD=mold CXX_LD=mold
+    msg 'Using mold linker (CC_LD=mold, -fuse-ld=mold)'
   fi
 
   export PKG_CONFIG_PATH="$prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"

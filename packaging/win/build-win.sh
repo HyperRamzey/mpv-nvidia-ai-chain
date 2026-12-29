@@ -139,15 +139,23 @@ base_cflags="${CFLAGS:--O3 -pipe}"
 export CFLAGS="$base_cflags -ffunction-sections -fdata-sections"
 export CXXFLAGS="${CXXFLAGS:-$base_cflags} -ffunction-sections -fdata-sections"
 
+# Export CC_LD/CXX_LD alongside -fuse-ld=lld so Meson's LLVMDynamicLinker probes
+# linker flags (such as --allow-shlib-undefined, unsupported by MinGW ld.lld)
+# against ld.lld rather than falling back to GNU ld.bfd during feature detection.
 win_ldflags="-Wl,--gc-sections"
-if command -v ld.lld >/dev/null 2>&1; then
+if [[ "${LDFLAGS:-}" != *-fuse-ld=* && -z "${CC_LD:-}" && -z "${CXX_LD:-}" ]] \
+    && command -v ld.lld >/dev/null 2>&1; then
     lld_probe="$work/lld-probe.exe"
+    lld_dll_probe="$work/lld-probe.dll"
     if printf 'int main(void){return 0;}\n' \
-        | gcc -x c - -fuse-ld=lld -o "$lld_probe" >/dev/null 2>&1; then
+        | gcc -x c - -fuse-ld=lld -Wl,--gc-sections -o "$lld_probe" >/dev/null 2>&1 \
+        && printf 'int f(void){return 0;}\n' \
+        | gcc -x c - -shared -fuse-ld=lld -Wl,--gc-sections -o "$lld_dll_probe" >/dev/null 2>&1; then
         win_ldflags="-fuse-ld=lld $win_ldflags"
-        msg "Using lld linker (-fuse-ld=lld)"
+        export CC_LD=lld CXX_LD=lld
+        msg "Using lld linker (CC_LD=lld, -fuse-ld=lld)"
     fi
-    rm -f "$lld_probe"
+    rm -f "$lld_probe" "$lld_dll_probe"
 fi
 export LDFLAGS="${LDFLAGS:+$LDFLAGS }$win_ldflags"
 
